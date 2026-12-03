@@ -1,0 +1,1492 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  if (days > 0) return `${days}d ${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
+  if (hours > 0) return `${pad(hours)}h ${pad(mins)}m ${pad(secs)}s`;
+  return `${pad(mins)}m ${pad(secs)}s`;
+}
+
+function toLocalInputValue(ms) {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export default function Page() {
+  const [view, V] = useState('home');
+  const [data, D] = useState(null);
+  const [schedule, setSchedule] = useState(null);
+  const [scheduleInput, setScheduleInput] = useState('');
+  const [nowMs, setNowMs] = useState(Date.now());
+  const [error, E] = useState('');
+  const [busy, B] = useState(false);
+  const [selected, S] = useState([]);
+  const [seconds, T] = useState(60);
+  const [examSeconds, setExamSeconds] = useState(3000);
+  const [rows, R] = useState([]);
+  const [section, F] = useState('all');
+  const [sort, O] = useState('rank');
+  const [ai, I] = useState({});
+  const [aiStatus, setAiStatus] = useState({});
+  const [warning, W] = useState('');
+
+  const [cameraOn, setCameraOn] = useState(false);
+  const [photo, setPhoto] = useState('');
+  const [cameraErr, setCameraErr] = useState('');
+
+  const queue = useRef(Promise.resolve());
+  const pendingCount = useRef(0);
+  const lastViolationAt = useRef(0);
+  const active = useRef(false);
+  const clockOffset = useRef(0);
+  const lastExpireSyncAt = useRef(0);
+  const lastUnlockSyncAt = useRef(0);
+  const lastScheduleSyncAt = useRef(0);
+  const regVideoRef = useRef(null);
+  const examVideoRef = useRef(null);
+  const streamRef = useRef(null);
+
+  const q = data?.question;
+  const a = data?.attempt;
+  const totalQuestions = data?.total || a?.total || data?.questions?.length || 50;
+  const isLastQuestion = Boolean(a && data?.total && a.index >= data.total - 1);
+
+  function serverNowEstimate() {
+    return Date.now() + clockOffset.current;
+  }
+
+  function remainingSeconds(deadline) {
+    if (!deadline) return 0;
+    return Math.max(0, Math.ceil((deadline - serverNowEstimate()) / 1000));
+  }
+
+  function stopCamera() {
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop();
+      }
+      streamRef.current = null;
+    }
+    if (regVideoRef.current) regVideoRef.current.srcObject = null;
+    if (examVideoRef.current) examVideoRef.current.srcObject = null;
+    setCameraOn(false);
+  }
+
+  async function enableCamera({ clearPhoto = true } = {}) {
+    setCameraErr('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraErr('Camera API is not supported in this browser.');
+      return;
+    }
+    try {
+      if (!streamRef.current || !streamRef.current.active) {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        streamRef.current = stream;
+      }
+      setCameraOn(true);
+      if (clearPhoto) setPhoto('');
+    } catch {
+      setCameraOn(false);
+      setCameraErr('Camera access denied. Please allow camera permission.');
+    }
+  }
+
+  function attachVideoStream() {
+    const stream = streamRef.current;
+    const el = view === 'exam' ? examVideoRef.current : regVideoRef.current;
+    if (el && stream) {
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      el.play?.().catch(() => {});
+    }
+  }
+
+  useEffect(() => {
+    attachVideoStream();
+  }, [view, cameraOn]);
+
+  useEffect(() => {
+    if (view === 'exam') {
+      if (!streamRef.current || !streamRef.current.active) {
+        enableCamera({ clearPhoto: false });
+      } else {
+        setCameraOn(true);
+        attachVideoStream();
+      }
+    } else if (view !== 'register') {
+      stopCamera();
+    }
+  }, [view]);
+
+  useEffect(() => () => stopCamera(), []);
+
+  function capturePhotoFromVideo() {
+    const video = regVideoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) return '';
+    const size = 280;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const side = Math.min(vw, vh);
+    const sx = (vw - side) / 2;
+    const sy = (vh - side) / 2;
+    ctx.drawImage(video, sx, sy, side, side, 0, 0, size, size);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    setPhoto(dataUrl);
+    return dataUrl;
+  }
+
+  async function loadSchedule() {
+    try {
+      const r = await fetch('/api/schedule', { cache: 'no-store' });
+      const j = await r.json();
+      if (typeof j.serverNow === 'number') {
+        clockOffset.current = j.serverNow - Date.now();
+      }
+      setSchedule(j);
+      if (j.startAt && !scheduleInput) {
+        setScheduleInput(toLocalInputValue(j.startAt));
+      }
+    } catch {
+      // Ignore transient network errors when polling schedule.
+    }
+  }
+
+  async function call(action, body = {}) {
+    const r = await fetch('/api/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const text = await r.text();
+    let j = {};
+    try {
+      j = text ? JSON.parse(text) : {};
+    } catch {
+      if (!r.ok) throw Error(`Request failed (${r.status})`);
+    }
+    if (!r.ok) {
+      const err = Error(j.error || `Request failed (${r.status})`);
+      err.status = r.status;
+      throw err;
+    }
+    return j;
+  }
+
+  function apply(j) {
+    if (typeof j.serverNow === 'number') {
+      clockOffset.current = j.serverNow - Date.now();
+    }
+    D(j);
+    if (j.attempt.status === 'submitted') {
+      active.current = false;
+      V('result');
+      lastUnlockSyncAt.current = 0;
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    active.current = true;
+    V('exam');
+    S(j.attempt.answers[j.question._id] || []);
+    const examEnd = j.examEndAt || j.attempt.examEndAt || j.attempt.deadline;
+    T(remainingSeconds(Math.min(j.attempt.deadline, examEnd)));
+    setExamSeconds(remainingSeconds(examEnd));
+    lastExpireSyncAt.current = 0;
+  }
+
+  function act(action, body = {}) {
+    const task = queue.current.then(async () => {
+      pendingCount.current += 1;
+      B(true);
+      E('');
+      try {
+        let res;
+        try {
+          res = await call(action, body);
+        } catch (err) {
+          if (err.status === 409) {
+            res = await call(action, body);
+          } else {
+            throw err;
+          }
+        }
+        apply(res);
+      } catch (err) {
+        E(err.message);
+      } finally {
+        pendingCount.current -= 1;
+        if (pendingCount.current <= 0) {
+          pendingCount.current = 0;
+          B(false);
+        }
+      }
+    });
+    queue.current = task.catch(() => {});
+    return task;
+  }
+
+  useEffect(() => {
+    loadSchedule();
+    call('state').then(apply).catch(() => {});
+  }, []);
+
+  // Live 1s clock for home/register schedule countdown and locked-results countdown
+  useEffect(() => {
+    if (view !== 'home' && view !== 'register' && !(view === 'result' && data?.resultsLocked)) {
+      return;
+    }
+    const tick = setInterval(() => {
+      const est = serverNowEstimate();
+      setNowMs(est);
+
+      if ((view === 'home' || view === 'register') && schedule?.configured) {
+        const crossedStart = schedule.status === 'upcoming' && est >= schedule.startAt;
+        const crossedEnd = schedule.status === 'live' && est >= schedule.endAt;
+        if ((crossedStart || crossedEnd) && Date.now() - lastScheduleSyncAt.current > 1500) {
+          lastScheduleSyncAt.current = Date.now();
+          loadSchedule();
+        }
+      }
+
+      if (view === 'result' && data?.resultsLocked && data?.resultsAt && est >= data.resultsAt) {
+        if (Date.now() - lastUnlockSyncAt.current > 2000) {
+          lastUnlockSyncAt.current = Date.now();
+          act('state');
+        }
+      }
+    }, 500);
+    return () => clearInterval(tick);
+  }, [view, schedule, data?.resultsLocked, data?.resultsAt]);
+
+  // Refresh schedule periodically on home/register, and poll state while results are locked
+  useEffect(() => {
+    if (view === 'home' || view === 'register') {
+      const poll = setInterval(loadSchedule, 15000);
+      return () => clearInterval(poll);
+    }
+    if (view === 'result' && data?.resultsLocked) {
+      const poll = setInterval(() => {
+        call('state').then(apply).catch(() => {});
+      }, 5000);
+      return () => clearInterval(poll);
+    }
+  }, [view, data?.resultsLocked]);
+
+  // Exam timer (per-question 60s + 50-minute overall window)
+  useEffect(() => {
+    if (view !== 'exam' || !a?.deadline) return;
+    const examEnd = data?.examEndAt || a?.examEndAt || a.deadline;
+    const timer = setInterval(() => {
+      const qSec = remainingSeconds(Math.min(a.deadline, examEnd));
+      const eSec = remainingSeconds(examEnd);
+      T(qSec);
+      setExamSeconds(eSec);
+      if ((qSec === 0 || eSec === 0) && Date.now() - lastExpireSyncAt.current > 2000) {
+        lastExpireSyncAt.current = Date.now();
+        act('state');
+      }
+    }, 250);
+    return () => clearInterval(timer);
+  }, [view, a?.deadline, data?.examEndAt, a?.examEndAt]);
+
+  // Proctoring event listeners
+  useEffect(() => {
+    if (view !== 'exam') return;
+    const violation = (type) => {
+      if (!active.current || Date.now() - lastViolationAt.current < 2200) return;
+      lastViolationAt.current = Date.now();
+      W(type);
+      act('violation', { type });
+    };
+    const visibility = () => {
+      if (document.hidden) violation('Tab or app switched');
+    };
+    const full = () => {
+      if (!document.fullscreenElement) violation('Fullscreen exited');
+    };
+    const blur = () => violation('Window lost focus');
+    const block = (e) => {
+      e.preventDefault();
+      violation(e.type + ' attempt');
+    };
+    const key = (e) => {
+      if (
+        e.key === 'F12' ||
+        ((e.ctrlKey || e.metaKey) && ['c', 'v', 'x', 'f', 'u'].includes(e.key.toLowerCase()))
+      ) {
+        e.preventDefault();
+        violation('Restricted shortcut');
+      }
+    };
+    const back = () => {
+      history.pushState({}, '');
+      violation('Back navigation');
+    };
+
+    history.pushState({}, '');
+    document.addEventListener('visibilitychange', visibility);
+    document.addEventListener('fullscreenchange', full);
+    window.addEventListener('blur', blur);
+    window.addEventListener('popstate', back);
+    document.addEventListener('keydown', key);
+    for (const x of ['copy', 'cut', 'paste', 'contextmenu']) {
+      document.addEventListener(x, block);
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', visibility);
+      document.removeEventListener('fullscreenchange', full);
+      window.removeEventListener('blur', blur);
+      window.removeEventListener('popstate', back);
+      document.removeEventListener('keydown', key);
+      for (const x of ['copy', 'cut', 'paste', 'contextmenu']) {
+        document.removeEventListener(x, block);
+      }
+    };
+  }, [view]);
+
+  function getScheduleStatus() {
+    if (!schedule || !schedule.configured) return 'unconfigured';
+    if (nowMs < schedule.startAt) return 'upcoming';
+    if (nowMs < schedule.endAt) return 'live';
+    return 'ended';
+  }
+
+  const liveScheduleStatus = getScheduleStatus();
+
+  async function start(e) {
+    e.preventDefault();
+    E('');
+    if (liveScheduleStatus !== 'live') {
+      E('Assessment can only be started during the scheduled 50-minute window.');
+      return;
+    }
+    const formValues = Object.fromEntries(new FormData(e.target));
+    let capturedPhoto = photo;
+    if (!capturedPhoto && cameraOn) {
+      capturedPhoto = capturePhotoFromVideo();
+    }
+    if (!capturedPhoto) {
+      E('Please allow camera access and capture your photo before starting the assessment.');
+      return;
+    }
+
+    B(true);
+    try {
+      await document.documentElement.requestFullscreen?.().catch(() => {});
+      await call('start', { ...formValues, photo: capturedPhoto });
+      apply(await call('state'));
+    } catch (err) {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      }
+      E(err.message);
+    } finally {
+      B(false);
+    }
+  }
+
+  async function admin(e) {
+    e.preventDefault();
+    E('');
+    B(true);
+    try {
+      await call('admin-login', { password: new FormData(e.target).get('password') });
+      const res = await call('admin-data');
+      R(res.rows);
+      if (res.schedule) {
+        setSchedule(res.schedule);
+        setScheduleInput(res.schedule.startAt ? toLocalInputValue(res.schedule.startAt) : '');
+      }
+      V('admin');
+    } catch (err) {
+      E(err.message);
+    } finally {
+      B(false);
+    }
+  }
+
+  async function saveSchedule(customStartAt) {
+    E('');
+    const startAt =
+      typeof customStartAt === 'number'
+        ? customStartAt
+        : scheduleInput
+          ? new Date(scheduleInput).getTime()
+          : NaN;
+    if (!Number.isFinite(startAt) || startAt <= 0) {
+      E('Select a valid start date and time.');
+      return;
+    }
+    B(true);
+    try {
+      const res = await call('admin-schedule', { startAt });
+      setSchedule(res.schedule);
+      setScheduleInput(toLocalInputValue(res.schedule.startAt));
+    } catch (err) {
+      E(err.message);
+    } finally {
+      B(false);
+    }
+  }
+
+  async function clearSchedule() {
+    E('');
+    B(true);
+    try {
+      const res = await call('admin-schedule', { clear: true });
+      setSchedule(res.schedule);
+      setScheduleInput('');
+    } catch (err) {
+      E(err.message);
+    } finally {
+      B(false);
+    }
+  }
+
+  async function declareResults(declare = true) {
+    E('');
+    B(true);
+    try {
+      const res = await call('admin-declare-results', { declare });
+      if (res.schedule) setSchedule(res.schedule);
+      if (res.rows) R(res.rows);
+    } catch (err) {
+      E(err.message);
+    } finally {
+      B(false);
+    }
+  }
+
+  function optionTexts(item, ids) {
+    return (ids || [])
+      .map((id) => item.options.find((o) => o.id === id)?.text)
+      .filter(Boolean);
+  }
+
+  function getQuestionOutcome(item) {
+    const picked = a.answers[item._id] || [];
+    if (!picked.length) return 'Skipped';
+    const expected = [...item.correct].sort().join(',');
+    const actual = [...picked].sort().join(',');
+    return expected === actual ? 'Correct' : 'Incorrect';
+  }
+
+  function getDetailedExplanation(item) {
+    if (ai[item._id]) return ai[item._id];
+    if (item.solution && item.solution.trim()) return item.solution.trim();
+    const correctTexts = optionTexts(item, item.correct);
+    return correctTexts.length
+      ? `The correct answer is: ${correctTexts.join('; ')}.`
+      : 'Detailed explanation not available.';
+  }
+
+  async function downloadCertificate() {
+    const [{ jsPDF }, QRCode] = await Promise.all([import('jspdf'), import('qrcode')]);
+    const p = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const pageW = 297;
+    const pageH = 210;
+    const total = data.total || a.total || data.questions.length;
+    const pct = total ? Math.round((a.score / total) * 100) : 0;
+    const verifyId = a.verifyId || `${a.usn}-${a.submittedAt}`;
+    const verifyUrl = `${window.location.origin}/verify?id=${encodeURIComponent(verifyId)}`;
+    const qrDataUrl =
+      a.qrCode ||
+      (await QRCode.toDataURL(verifyUrl, {
+        width: 280,
+        margin: 1,
+        color: { dark: '#004d26', light: '#ffffff' },
+      }));
+
+    p.setFillColor(253, 253, 250);
+    p.rect(0, 0, pageW, pageH, 'F');
+
+    p.setDrawColor(0, 107, 54);
+    p.setLineWidth(2.2);
+    p.rect(8, 8, pageW - 16, pageH - 16);
+
+    p.setDrawColor(184, 134, 11);
+    p.setLineWidth(0.7);
+    p.rect(12, 12, pageW - 24, pageH - 24);
+
+    p.setFillColor(0, 107, 54);
+    for (const [cx, cy] of [
+      [12, 12],
+      [pageW - 16, 12],
+      [12, pageH - 16],
+      [pageW - 16, pageH - 16],
+    ]) {
+      p.rect(cx, cy, 4, 4, 'F');
+    }
+
+    if (a.photo) {
+      const imgFormat = a.photo.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+      p.setDrawColor(0, 107, 54);
+      p.setLineWidth(0.6);
+      p.rect(244, 18, 32, 32);
+      p.addImage(a.photo, imgFormat, 245, 19, 30, 30);
+      p.setFont('helvetica', 'bold');
+      p.setTextColor(75, 85, 99);
+      p.setFontSize(7);
+      p.text('CANDIDATE PHOTO', 260, 54.5, { align: 'center' });
+    }
+
+    p.setFont('times', 'bold');
+    p.setTextColor(0, 107, 54);
+    p.setFontSize(21);
+    p.text('HKBK COLLEGE OF ENGINEERING', pageW / 2, 29, { align: 'center' });
+
+    p.setFont('helvetica', 'normal');
+    p.setTextColor(75, 85, 99);
+    p.setFontSize(10);
+    p.text('Department of Computer Science & Engineering · Bengaluru', pageW / 2, 36, {
+      align: 'center',
+    });
+
+    p.setDrawColor(184, 134, 11);
+    p.setLineWidth(0.5);
+    p.line(55, 42, pageW - 60, 42);
+
+    p.setFont('times', 'bold');
+    p.setTextColor(17, 24, 39);
+    p.setFontSize(27);
+    p.text('CERTIFICATE OF COMPLETION', pageW / 2, 57, { align: 'center' });
+
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(0, 107, 54);
+    p.setFontSize(10.5);
+    p.text('BCS501 · SOFTWARE ENGINEERING AND PROJECT MANAGEMENT', pageW / 2, 65, {
+      align: 'center',
+    });
+
+    p.setFont('times', 'italic');
+    p.setTextColor(75, 85, 99);
+    p.setFontSize(13);
+    p.text('This is to proudly certify that', pageW / 2, 79, { align: 'center' });
+
+    p.setFont('times', 'bold');
+    p.setTextColor(0, 107, 54);
+    p.setFontSize(25);
+    p.text(a.name, pageW / 2, 92, { align: 'center' });
+
+    p.setDrawColor(184, 134, 11);
+    p.setLineWidth(0.5);
+    p.line(78, 96, pageW - 78, 96);
+
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(31, 41, 55);
+    p.setFontSize(11);
+    p.text(`USN: ${a.usn}   |   Section: ${a.section}`, pageW / 2, 105, { align: 'center' });
+
+    p.setFont('helvetica', 'normal');
+    p.setTextColor(55, 65, 81);
+    p.setFontSize(11);
+    p.text(
+      'has successfully completed the Software Engineering and Project Management assessment with a verified score of',
+      pageW / 2,
+      116,
+      { align: 'center' }
+    );
+
+    p.setFillColor(238, 248, 242);
+    p.setDrawColor(0, 107, 54);
+    p.setLineWidth(0.6);
+    p.roundedRect(pageW / 2 - 42, 122, 84, 14, 2, 2, 'FD');
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(0, 107, 54);
+    p.setFontSize(15);
+    p.text(`${a.score} / ${total}  (${pct}%)`, pageW / 2, 131.5, { align: 'center' });
+
+    const issuedDate = new Date(a.submittedAt).toLocaleDateString('en-IN', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+
+    p.setFont('helvetica', 'normal');
+    p.setTextColor(55, 65, 81);
+    p.setFontSize(9.5);
+    p.text('Course: BCS501 (SEPM)', 24, 155);
+    p.text(`Issued On: ${issuedDate}`, 24, 162);
+    p.text(`Certificate ID: ${verifyId}`, 24, 169);
+
+    p.setFillColor(238, 248, 242);
+    p.setDrawColor(0, 107, 54);
+    p.setLineWidth(0.8);
+    p.roundedRect(102, 149, 93, 28, 3, 3, 'FD');
+    p.setDrawColor(184, 134, 11);
+    p.setLineWidth(0.4);
+    p.roundedRect(104, 151, 89, 24, 2, 2, 'S');
+
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(0, 107, 54);
+    p.setFontSize(10.5);
+    p.text('DIGITALLY SIGNED & VERIFIED', 148.5, 160, { align: 'center' });
+
+    p.setFont('helvetica', 'normal');
+    p.setTextColor(31, 41, 55);
+    p.setFontSize(8.5);
+    p.text('HKBK College of Engineering', 148.5, 166.5, { align: 'center' });
+    p.setTextColor(75, 85, 99);
+    p.setFontSize(7.5);
+    p.text('Electronic Verification · No Manual Signature Required', 148.5, 172, {
+      align: 'center',
+    });
+
+    p.setDrawColor(0, 107, 54);
+    p.setLineWidth(0.4);
+    p.rect(236, 143, 38, 38);
+    p.addImage(qrDataUrl, 'PNG', 237.5, 144.5, 35, 35);
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(0, 107, 54);
+    p.setFontSize(8);
+    p.text('SCAN TO VERIFY', 255, 187, { align: 'center' });
+
+    p.save(`${a.usn}-certificate.pdf`);
+  }
+
+  async function downloadReport() {
+    const { jsPDF } = await import('jspdf');
+    const p = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const total = data.total || a.total || data.questions.length;
+    const pct = total ? Math.round((a.score / total) * 100) : 0;
+
+    p.setTextColor(0, 107, 54);
+    p.setFont('helvetica', 'bold');
+    p.setFontSize(18);
+    p.text('HKBK College of Engineering', 16, 20);
+    p.setTextColor(17, 24, 39);
+    p.setFontSize(13.5);
+    p.text('BCS501 · Software Engineering and Project Management — Report', 16, 28);
+
+    p.setFont('helvetica', 'normal');
+    p.setFontSize(10.5);
+    const meta = [
+      `Student: ${a.name} (${a.usn}) · Section ${a.section}`,
+      `Score: ${a.score}/${total} (${pct}%) · Submission: ${a.reason} · Security Events: ${(a.violations || []).length}`,
+      `Submitted: ${new Date(a.submittedAt).toLocaleString()}`,
+    ];
+    let y = 37;
+    for (const line of meta) {
+      p.text(line, 16, y);
+      y += 6;
+    }
+    p.setDrawColor(0, 107, 54);
+    p.line(16, y, 194, y);
+    y += 8;
+
+    data.questions.forEach((item, idx) => {
+      const outcome = getQuestionOutcome(item);
+      const pickedIds = a.answers[item._id] || [];
+      const userAns = optionTexts(item, pickedIds).join('; ') || 'Skipped';
+      const correctAns = optionTexts(item, item.correct).join('; ');
+      const detail = getDetailedExplanation(item);
+
+      const qLines = p.splitTextToSize(`Q${idx + 1}. ${item.question}`, 176);
+      const optLinesList = item.options.map((o) => {
+        const isSelected = pickedIds.includes(o.id);
+        const isCorrect = item.correct.includes(o.id);
+        const flags = [];
+        if (isSelected) flags.push('Selected');
+        if (isCorrect) flags.push('Correct');
+        const tag = flags.length ? ` [${flags.join(', ')}]` : '';
+        return {
+          isCorrect,
+          isSelected,
+          lines: p.splitTextToSize(`  ${o.id}) ${o.text}${tag}`, 172),
+        };
+      });
+      const uLines = p.splitTextToSize(`Your Selection (${outcome}): ${userAns}`, 176);
+      const cLines = p.splitTextToSize(`Actual Correct Answer: ${correctAns}`, 176);
+      const dLines = p.splitTextToSize(`Detailed Answer: ${detail}`, 176);
+
+      const totalOptionLines = optLinesList.reduce((acc, o) => acc + o.lines.length, 0);
+      const blockHeight =
+        (qLines.length + totalOptionLines + uLines.length + cLines.length + dLines.length) * 4.6 + 10;
+
+      if (y + blockHeight > 282) {
+        p.addPage();
+        y = 18;
+      }
+
+      p.setFont('helvetica', 'bold');
+      p.setTextColor(17, 24, 39);
+      p.setFontSize(10);
+      p.text(qLines, 16, y);
+      y += qLines.length * 4.6 + 1.5;
+
+      p.setFont('helvetica', 'normal');
+      p.setFontSize(9.5);
+      for (const opt of optLinesList) {
+        if (opt.isCorrect) {
+          p.setTextColor(0, 107, 54);
+        } else if (opt.isSelected) {
+          p.setTextColor(153, 27, 27);
+        } else {
+          p.setTextColor(55, 65, 81);
+        }
+        p.text(opt.lines, 16, y);
+        y += opt.lines.length * 4.5;
+      }
+      y += 1;
+
+      p.setFont('helvetica', 'bold');
+      p.setTextColor(
+        outcome === 'Correct' ? 0 : 153,
+        outcome === 'Correct' ? 107 : 27,
+        outcome === 'Correct' ? 54 : 27
+      );
+      p.text(uLines, 16, y);
+      y += uLines.length * 4.6;
+
+      p.setTextColor(0, 107, 54);
+      p.text(cLines, 16, y);
+      y += cLines.length * 4.6;
+
+      p.setFont('helvetica', 'normal');
+      p.setTextColor(31, 41, 55);
+      p.text(dLines, 16, y);
+      y += dLines.length * 4.6 + 5;
+
+      p.setDrawColor(229, 231, 235);
+      p.line(16, y - 2, 194, y - 2);
+    });
+
+    p.save(`${a.usn}-assessment-report.pdf`);
+  }
+
+  function renderScheduleBanner() {
+    if (!schedule) {
+      return (
+        <div className="schedule-banner warn">
+          <strong>Checking assessment schedule…</strong>
+        </div>
+      );
+    }
+    if (liveScheduleStatus === 'unconfigured') {
+      return (
+        <div className="schedule-banner warn">
+          <strong>Assessment Not Scheduled Yet</strong>
+          <p style={{ margin: '6px 0 0' }}>
+            The administrator has not set the exam start date and time yet. The assessment cannot
+            start until it is scheduled.
+          </p>
+        </div>
+      );
+    }
+    if (liveScheduleStatus === 'upcoming') {
+      return (
+        <div className="schedule-banner">
+          <small>TIME REMAINING TO START EXAM</small>
+          <div className="countdown">{formatDuration(schedule.startAt - nowMs)}</div>
+          <p className="muted" style={{ margin: 0 }}>
+            Scheduled window: {new Date(schedule.startAt).toLocaleString()} –{' '}
+            {new Date(schedule.endAt).toLocaleTimeString()} (50 minutes)
+          </p>
+        </div>
+      );
+    }
+    if (liveScheduleStatus === 'live') {
+      return (
+        <div className="schedule-banner">
+          <small>ASSESSMENT WINDOW LIVE · CLOSES IN</small>
+          <div className="countdown">{formatDuration(schedule.endAt - nowMs)}</div>
+          <p className="muted" style={{ margin: 0 }}>
+            Ends at {new Date(schedule.endAt).toLocaleString()}. Results unlock after the 50-minute
+            window completes.
+          </p>
+        </div>
+      );
+    }
+    return (
+      <div className="schedule-banner warn">
+        <strong>Assessment Window Ended</strong>
+        <p style={{ margin: '6px 0 0' }}>
+          The scheduled 50-minute window ended at {new Date(schedule.endAt).toLocaleString()}. Wait
+          for the administrator to schedule a new session.
+        </p>
+      </div>
+    );
+  }
+
+  const filtered = rows
+    .filter((r) => section === 'all' || r.section === section)
+    .sort((x, y) =>
+      sort === 'usn'
+        ? x.usn.localeCompare(y.usn)
+        : (y.score ?? -1) - (x.score ?? -1) || x.usn.localeCompare(y.usn)
+    );
+
+  function csv() {
+    const fields = [
+      'name',
+      'email',
+      'usn',
+      'section',
+      'score',
+      'status',
+      'reason',
+      'startedAt',
+      'submittedAt',
+      'answers',
+      'violations',
+    ];
+    const cell = (v) =>
+      '"' +
+      String(v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : v)
+        .replace(/^[=+\-@]/, "'$&")
+        .replaceAll('"', '""') +
+      '"';
+    const blob = new Blob(
+      [fields.join(',') + '\n' + filtered.map((r) => fields.map((k) => cell(r[k])).join(',')).join('\n')],
+      { type: 'text/csv' }
+    );
+    const url = URL.createObjectURL(blob);
+    const el = document.createElement('a');
+    el.href = url;
+    el.download = 'student-results.csv';
+    el.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <>
+      <header>
+        <strong>
+          SEPM Assessment <em>AI</em>
+        </strong>
+        <span>HKBK College of Engineering · BCS501</span>
+        {view !== 'exam' && (
+          <nav>
+            <button
+              className="plain"
+              onClick={() => {
+                V('home');
+                E('');
+                loadSchedule();
+              }}
+            >
+              Home
+            </button>
+            <button
+              className="outline"
+              onClick={() => {
+                V('login');
+                E('');
+              }}
+            >
+              Admin login
+            </button>
+          </nav>
+        )}
+      </header>
+
+      <main className={view === 'exam' ? 'exam' : ''}>
+        {error && (
+          <p role="alert" className="alert">
+            {error}
+          </p>
+        )}
+
+        {view === 'home' && (
+          <>
+            {renderScheduleBanner()}
+            <section className="hero">
+              <div>
+                <small>HKBK COLLEGE OF ENGINEERING · BCS501</small>
+                <h1>
+                  Assess. Learn.
+                  <br />
+                  <em>Improve.</em>
+                </h1>
+                <p>
+                  Software Engineering and Project Management assessment platform. Capture your
+                  verification photo, complete the 50-minute test, and unlock your full report and
+                  digitally verified certificate once the 50-minute window ends.
+                </p>
+                <button
+                  disabled={liveScheduleStatus !== 'live'}
+                  onClick={() => {
+                    V('register');
+                    E('');
+                  }}
+                >
+                  {liveScheduleStatus === 'live'
+                    ? 'Start assessment →'
+                    : liveScheduleStatus === 'upcoming'
+                      ? `Starts in ${formatDuration(schedule.startAt - nowMs)}`
+                      : liveScheduleStatus === 'ended'
+                        ? 'Assessment ended'
+                        : 'Waiting for admin schedule'}
+                </button>
+              </div>
+              <div className="art">
+                <div>SEPM ASSESSMENT / BCS501</div>
+                <h2>
+                  50 questions.
+                  <br />
+                  50-minute window.
+                </h2>
+                <div className="bar">
+                  <i style={{ width: '65%' }} />
+                </div>
+                <p>Live camera proctoring · QR verified certificate</p>
+              </div>
+            </section>
+            <section className="features">
+              {[
+                'Scheduled 50-min window',
+                'Results after 50 min',
+                'Live camera monitor',
+                'QR digital certificate',
+              ].map((x, i) => (
+                <article key={x}>
+                  <small>0{i + 1}</small>
+                  <h3>{x}</h3>
+                </article>
+              ))}
+            </section>
+          </>
+        )}
+
+        {view === 'register' && (
+          <section className="panel narrow">
+            {renderScheduleBanner()}
+            <h2>Student registration</h2>
+            <form onSubmit={start}>
+              <label>
+                Full name
+                <input name="name" required maxLength={100} />
+              </label>
+              <label>
+                College email
+                <input name="email" type="email" placeholder="name@hkbk.edu.in" required />
+              </label>
+              <label>
+                USN
+                <input name="usn" required placeholder="1HK23CS001" />
+              </label>
+              <label>
+                Section
+                <select name="section">
+                  {['A', 'B', 'C'].map((x) => (
+                    <option key={x}>{x}</option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="camera-box">
+                <strong>Candidate Photo & Live Camera Verification (Required)</strong>
+                <small className="muted">
+                  Allow camera access and capture one photo for your certificate. Your camera stays
+                  visible during the exam without recording.
+                </small>
+                {cameraErr && <p className="alert">{cameraErr}</p>}
+                {cameraOn && !photo && (
+                  <video ref={regVideoRef} autoPlay playsInline muted className="camera-preview" />
+                )}
+                {photo && (
+                  <img src={photo} alt="Captured candidate" className="camera-preview" />
+                )}
+                <div className="actions">
+                  {!cameraOn && !photo && (
+                    <button type="button" className="outline" onClick={() => enableCamera()}>
+                      Allow Camera
+                    </button>
+                  )}
+                  {cameraOn && !photo && (
+                    <button type="button" onClick={capturePhotoFromVideo}>
+                      Capture Photo
+                    </button>
+                  )}
+                  {photo && (
+                    <button type="button" className="outline" onClick={() => enableCamera()}>
+                      Retake Photo
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <p>
+                60 seconds per question within the 50-minute exam window. Each question must be
+                answered or skipped. Results and certificates release after the 50-minute window
+                ends.
+              </p>
+              <label className="check">
+                <input type="checkbox" required /> I accept the exam rules.
+              </label>
+              <button disabled={busy || liveScheduleStatus !== 'live'}>
+                {liveScheduleStatus === 'live'
+                  ? 'Enter fullscreen & start'
+                  : liveScheduleStatus === 'upcoming'
+                    ? `Starts in ${formatDuration(schedule.startAt - nowMs)}`
+                    : 'Assessment closed'}
+              </button>
+            </form>
+          </section>
+        )}
+
+        {view === 'exam' && q && (
+          <>
+            <section className="panel">
+              <div className="split">
+                <small>
+                  QUESTION {a.index + 1} / {data.total}
+                </small>
+                <strong>
+                  {seconds}s Q · {formatDuration(examSeconds * 1000)} Exam ·{' '}
+                  {(a.violations || []).length}/5 warnings
+                </strong>
+              </div>
+              <div className="bar">
+                <i style={{ width: `${((a.index + 1) / data.total) * 100}%` }} />
+              </div>
+              <small>{q.type === 'mcq' ? 'SELECT ONE ANSWER' : 'SELECT ALL CORRECT ANSWERS'}</small>
+              <h2>{q.question}</h2>
+              {q.image && <img className="diagram" src={q.image} alt="UML diagram" />}
+              {q.options.map((o) => (
+                <label className={'option ' + (selected.includes(o.id) ? 'chosen' : '')} key={o.id}>
+                  <input
+                    type={q.type === 'mcq' ? 'radio' : 'checkbox'}
+                    name="option"
+                    checked={selected.includes(o.id)}
+                    onChange={() => {
+                      const next =
+                        q.type === 'mcq'
+                          ? [o.id]
+                          : selected.includes(o.id)
+                            ? selected.filter((x) => x !== o.id)
+                            : [...selected, o.id];
+                      S(next);
+                      act('answer', { id: q._id, selected: next });
+                    }}
+                  />
+                  {o.text}
+                </label>
+              ))}
+              <p className="muted">
+                {selected.length === 0
+                  ? 'Select an option or click Skip to move to the next question.'
+                  : isLastQuestion
+                    ? 'Final question ready. Click Submit assessment to finish.'
+                    : 'Answer saved. Click Next to proceed.'}
+              </p>
+              {isLastQuestion ? (
+                <div className="split">
+                  <button
+                    className="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      if (confirm('Skip the final question and submit the assessment?')) {
+                        act('submit', { skip: true });
+                      }
+                    }}
+                  >
+                    Skip & Submit
+                  </button>
+                  <button
+                    disabled={busy || selected.length === 0}
+                    onClick={() => {
+                      if (confirm('Submit assessment now?')) {
+                        act('submit', { selected });
+                      }
+                    }}
+                  >
+                    Submit assessment
+                  </button>
+                </div>
+              ) : (
+                <div className="split">
+                  <button
+                    className="outline"
+                    disabled={busy}
+                    onClick={() => act('answer', { id: q._id, selected: [], skip: true, next: true })}
+                  >
+                    Skip
+                  </button>
+                  <button
+                    disabled={busy || selected.length === 0}
+                    onClick={() => act('answer', { id: q._id, selected, next: true })}
+                  >
+                    Next →
+                  </button>
+                </div>
+              )}
+              {warning && (
+                <div className="overlay">
+                  <div className="panel narrow">
+                    <h2>Security warning</h2>
+                    <p>
+                      {warning}. {(a.violations || []).length}/5 recorded. The fifth violation
+                      submits the assessment.
+                    </p>
+                    <button
+                      onClick={() => {
+                        W('');
+                        document.documentElement.requestFullscreen?.().catch(() => {});
+                      }}
+                    >
+                      Continue assessment
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Always-on small round live camera widget (no recording) visible on mobile & desktop */}
+            <div className="cam-floating" aria-label="Live camera monitor">
+              <div className="cam-ring">
+                {cameraOn ? (
+                  <video ref={examVideoRef} autoPlay playsInline muted />
+                ) : (
+                  <button
+                    type="button"
+                    className="cam-retry"
+                    onClick={() => enableCamera({ clearPhoto: false })}
+                  >
+                    Enable Cam
+                  </button>
+                )}
+              </div>
+              <span className="cam-pill">
+                <i className="cam-dot" /> {cameraOn ? 'CAM ON' : 'CAM OFF'}
+              </span>
+            </div>
+          </>
+        )}
+
+        {view === 'result' && a && data?.resultsLocked && (
+          <section className="panel narrow">
+            <span className="badge warn">Submitted · Results Locked</span>
+            <h2>Assessment submitted successfully</h2>
+            <p>
+              <strong>{a.name}</strong> ({a.usn} · Section {a.section})
+            </p>
+            <p className="muted">
+              Your score, detailed answer report, and certificate will unlock automatically when the
+              50-minute exam timer ends, or immediately if declared early by the administrator.
+            </p>
+            <div className="schedule-banner">
+              <small>RESULTS & CERTIFICATE UNLOCK IN</small>
+              <div className="countdown">{formatDuration((data.resultsAt || nowMs) - nowMs)}</div>
+              <p className="muted" style={{ margin: 0 }}>
+                Unlock time: {data.resultsAt ? new Date(data.resultsAt).toLocaleString() : '—'}
+              </p>
+            </div>
+            <button className="outline" disabled={busy} onClick={() => act('state')}>
+              Check Unlock Status
+            </button>
+          </section>
+        )}
+
+        {view === 'result' && a && !data?.resultsLocked && (
+          <>
+            <section className="panel">
+              <div className="verify-head">
+                <div>
+                  <small>ASSESSMENT SUBMITTED · {a.reason}</small>
+                  <h1>
+                    {a.score}
+                    <em>/{totalQuestions}</em>
+                  </h1>
+                  <p>
+                    {a.name} · {a.usn} · Section {a.section}
+                  </p>
+                  <p>
+                    {totalQuestions ? Math.round((a.score / totalQuestions) * 100) : 0}% score ·{' '}
+                    {(a.violations || []).length} security events
+                  </p>
+                </div>
+                {a.photo && <img src={a.photo} alt={a.name} className="verify-photo" />}
+              </div>
+              <div className="actions">
+                <button onClick={downloadReport}>Download report</button>
+                <button className="outline" onClick={downloadCertificate}>
+                  Download certificate
+                </button>
+                {a.verifyId && (
+                  <a
+                    className="btn-link outline"
+                    href={`/verify?id=${encodeURIComponent(a.verifyId)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    View QR verification page
+                  </a>
+                )}
+              </div>
+            </section>
+            <h2>Assessment report & detailed answers</h2>
+            {data.questions.map((item, idx) => {
+              const outcome = getQuestionOutcome(item);
+              const badgeClass =
+                outcome === 'Correct' ? 'ok' : outcome === 'Incorrect' ? 'bad' : 'warn';
+              const pickedIds = a.answers[item._id] || [];
+              const userAnswers = optionTexts(item, pickedIds);
+              const correctAnswers = optionTexts(item, item.correct);
+              const explanation = getDetailedExplanation(item);
+
+              return (
+                <details className="panel" key={item._id} open>
+                  <summary>
+                    Q{idx + 1}: {item.question}
+                  </summary>
+                  <div style={{ marginTop: 10 }}>
+                    <span className={`badge ${badgeClass}`}>{outcome}</span>
+                  </div>
+                  {item.image && <img className="diagram" src={item.image} alt="Diagram" />}
+                  <ul className="report-options">
+                    {item.options.map((o) => {
+                      const isSelected = pickedIds.includes(o.id);
+                      const isCorrect = item.correct.includes(o.id);
+                      const cls = isCorrect ? 'opt-correct' : isSelected ? 'opt-wrong' : '';
+                      const labels = [];
+                      if (isSelected) labels.push('Your selection');
+                      if (isCorrect) labels.push('Correct answer');
+                      return (
+                        <li key={o.id} className={cls}>
+                          <span>
+                            <strong>{o.id})</strong> {o.text}
+                          </span>
+                          {labels.length > 0 && <span className="opt-tag">{labels.join(' · ')}</span>}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <p>
+                    <strong>Your selected answer:</strong> {userAnswers.join('; ') || 'Skipped'}
+                  </p>
+                  <p>
+                    <strong>Actual correct answer:</strong> {correctAnswers.join('; ')}
+                  </p>
+                  <div className="explain-box">
+                    <strong>{ai[item._id] ? 'AI detailed answer:' : 'Detailed answer:'}</strong>
+                    <p style={{ margin: '6px 0 0' }}>{explanation}</p>
+                  </div>
+                  {data.aiConfigured && (
+                    <p>
+                      <button
+                        className="outline"
+                        disabled={aiStatus[item._id] === 'loading'}
+                        onClick={async () => {
+                          try {
+                            setAiStatus((x) => ({ ...x, [item._id]: 'loading' }));
+                            const j = await call('ai', { id: item._id });
+                            I((x) => ({ ...x, [item._id]: j.explanation }));
+                            setAiStatus((x) => ({ ...x, [item._id]: 'done' }));
+                          } catch (err) {
+                            setAiStatus((x) => ({ ...x, [item._id]: err.message }));
+                          }
+                        }}
+                      >
+                        {aiStatus[item._id] === 'loading'
+                          ? 'Generating AI explanation…'
+                          : ai[item._id]
+                            ? 'Regenerate AI explanation'
+                            : 'Explain with AI'}
+                      </button>
+                    </p>
+                  )}
+                  {aiStatus[item._id] &&
+                    aiStatus[item._id] !== 'loading' &&
+                    aiStatus[item._id] !== 'done' && (
+                      <p className="muted">
+                        AI note: {aiStatus[item._id]} (showing stored explanation).
+                      </p>
+                    )}
+                </details>
+              );
+            })}
+          </>
+        )}
+
+        {view === 'login' && (
+          <section className="panel narrow">
+            <h2>Administrator login</h2>
+            <form onSubmit={admin}>
+              <label>
+                Password
+                <input type="password" name="password" required />
+              </label>
+              <button disabled={busy}>Sign in</button>
+            </form>
+          </section>
+        )}
+
+        {view === 'admin' && (
+          <>
+            <section className="panel">
+              <div className="split">
+                <h2>Exam schedule (50-minute window)</h2>
+                <button
+                  className="outline"
+                  onClick={async () => {
+                    await call('logout');
+                    R([]);
+                    E('');
+                    V('home');
+                    loadSchedule();
+                  }}
+                >
+                  Sign out
+                </button>
+              </div>
+              <p className="muted">
+                Students cannot start until a start date and time is set. The exam runs for 50
+                minutes from the scheduled start, and results unlock after the 50 minutes end.
+              </p>
+              <p>
+                <strong>Current status:</strong>{' '}
+                {schedule?.configured
+                  ? `${schedule.status.toUpperCase()} · ${new Date(schedule.startAt).toLocaleString()} → ${new Date(schedule.endAt).toLocaleString()}`
+                  : 'NOT SCHEDULED'}
+              </p>
+              {schedule?.configured && (
+                <p>
+                  <strong>Results release:</strong>{' '}
+                  {schedule.resultsDeclared
+                    ? `DECLARED BY ADMIN (${schedule.resultsDeclaredAt ? new Date(schedule.resultsDeclaredAt).toLocaleString() : 'Now'})`
+                    : Date.now() >= schedule.endAt
+                      ? 'UNLOCKED (50-minute timer completed)'
+                      : `LOCKED UNTIL ${new Date(schedule.endAt).toLocaleTimeString()} (or declare early below)`}
+                </p>
+              )}
+              <div className="actions">
+                <input
+                  type="datetime-local"
+                  value={scheduleInput}
+                  onChange={(e) => setScheduleInput(e.target.value)}
+                />
+                <button disabled={busy} onClick={() => saveSchedule()}>
+                  Save schedule
+                </button>
+                <button
+                  type="button"
+                  className="outline"
+                  disabled={busy}
+                  onClick={() => saveSchedule(Date.now())}
+                >
+                  Start now (50m)
+                </button>
+                <button
+                  type="button"
+                  className="outline"
+                  disabled={busy}
+                  onClick={clearSchedule}
+                >
+                  Clear schedule
+                </button>
+                {schedule?.configured && !schedule.resultsDeclared && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      if (
+                        confirm(
+                          'Declare results now for all submitted students before the 50-minute timer finishes?'
+                        )
+                      ) {
+                        declareResults(true);
+                      }
+                    }}
+                  >
+                    Declare Results Now
+                  </button>
+                )}
+                {schedule?.configured && schedule.resultsDeclared && Date.now() < schedule.endAt && (
+                  <button
+                    type="button"
+                    className="outline"
+                    disabled={busy}
+                    onClick={() => declareResults(false)}
+                  >
+                    Revert to Timer Lock
+                  </button>
+                )}
+              </div>
+            </section>
+
+            <section className="panel">
+              <h2>Student records</h2>
+              <div className="actions">
+                <select value={section} onChange={(e) => F(e.target.value)}>
+                  {['all', 'A', 'B', 'C'].map((x) => (
+                    <option key={x}>{x}</option>
+                  ))}
+                </select>
+                <select value={sort} onChange={(e) => O(e.target.value)}>
+                  <option value="rank">Score rank</option>
+                  <option value="usn">USN order</option>
+                </select>
+                <button onClick={csv}>Export CSV</button>
+                <button
+                  className="outline"
+                  onClick={async () => {
+                    try {
+                      E('');
+                      const res = await call('admin-data');
+                      R(res.rows);
+                      if (res.schedule) setSchedule(res.schedule);
+                    } catch (err) {
+                      E(err.message);
+                    }
+                  }}
+                >
+                  Refresh
+                </button>
+              </div>
+              <p>{filtered.length} students</p>
+              <div className="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      {['Name', 'USN', 'Section', 'Email', 'Score', 'Status', 'Warnings'].map(
+                        (x) => (
+                          <th key={x}>{x}</th>
+                        )
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map((r) => (
+                      <tr key={r.usn}>
+                        <td>{r.name}</td>
+                        <td>{r.usn}</td>
+                        <td>{r.section}</td>
+                        <td>{r.email}</td>
+                        <td>{r.score ?? '—'}</td>
+                        <td>{r.status}</td>
+                        <td>{(r.violations || []).length}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+      <footer>
+        HKBK College of Engineering · Software Engineering and Project Management (BCS501)
+      </footer>
+    </>
+  );
+}

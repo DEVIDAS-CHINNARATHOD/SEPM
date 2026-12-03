@@ -1,0 +1,14 @@
+import './style.css';
+
+export const metadata = {
+  title: 'SEPM Assessment AI · HKBK College of Engineering',
+  description: 'BCS501 Software Engineering and Project Management assessment platform',
+};
+
+export default function Layout({ children }) {
+  return (
+    <html lang="en">
+      <body>{children}</body>
+    </html>
+  );
+}
