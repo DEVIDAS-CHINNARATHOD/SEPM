@@ -21,6 +21,20 @@ function toLocalInputValue(ms) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function formatDateTime(ms) {
+  if (!ms) return '—';
+  return new Date(ms).toLocaleString('en-IN', {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  });
+}
+
 const PLACEMENT_HELPFULNESS_OPTIONS = [
   'Significantly helped',
   'Moderately helped',
@@ -177,6 +191,11 @@ export default function Page() {
   const [warning, W] = useState('');
   const [examFocused, setExamFocused] = useState(true);
   const [adminNow, setAdminNow] = useState(Date.now());
+  const [adminTab, setAdminTab] = useState('overview');
+  const [liveStreams, setLiveStreams] = useState([]);
+  const [streamStatus, setStreamStatus] = useState('idle');
+  const [streamPaused, setStreamPaused] = useState(false);
+  const [streamNow, setStreamNow] = useState(Date.now());
 
   const [cameraOn, setCameraOn] = useState(false);
   const [photo, setPhoto] = useState('');
@@ -189,6 +208,11 @@ export default function Page() {
   const [feedbackComment, setFeedbackComment] = useState('');
   const [feedbackError, setFeedbackError] = useState('');
   const [feedbackBusy, setFeedbackBusy] = useState(false);
+
+  const [certUsn, setCertUsn] = useState('');
+  const [certLookup, setCertLookup] = useState(null);
+  const [certLookupError, setCertLookupError] = useState('');
+  const [certLookupBusy, setCertLookupBusy] = useState(false);
 
   const queue = useRef(Promise.resolve());
   const pendingCount = useRef(0);
@@ -534,13 +558,58 @@ export default function Page() {
       }).catch(() => {});
     };
     sendHeartbeat();
-    const hb = setInterval(sendHeartbeat, 10000);
+    const hb = setInterval(sendHeartbeat, 15000);
     return () => clearInterval(hb);
   }, [view, cameraOn, examFocused]);
 
+  // Zero-MongoDB live camera & progress stream from student to server memory
+  useEffect(() => {
+    if (view !== 'exam') return;
+    const captureLiveThumbnail = () => {
+      const video = examVideoRef.current;
+      if (!video || !video.videoWidth || !video.videoHeight) return '';
+      const size = 160;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const side = Math.min(vw, vh);
+      const sx = (vw - side) / 2;
+      const sy = (vh - side) / 2;
+      ctx.save();
+      ctx.translate(size, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, sx, sy, side, side, 0, 0, size, size);
+      ctx.restore();
+      return canvas.toDataURL('image/jpeg', 0.45);
+    };
+
+    const sendFrame = () => {
+      call('live-frame', {
+        index: a?.index || 0,
+        total: totalQuestions,
+        camOn: cameraOn,
+        focused: examFocused,
+        fullscreen: Boolean(document.fullscreenElement),
+        warnings: (a?.violations || []).length,
+        frame: cameraOn ? captureLiveThumbnail() : '',
+      }).catch(() => {});
+    };
+
+    const initialTimer = setTimeout(sendFrame, 600);
+    const frameTimer = setInterval(sendFrame, 4000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(frameTimer);
+    };
+  }, [view, cameraOn, examFocused, a?.index, totalQuestions, a?.violations?.length]);
+
   // Live assessment monitor polling in admin dashboard
   useEffect(() => {
-    if (view !== 'admin') return;
+    if (view !== 'admin' || adminTab !== 'overview') return;
     const poll = setInterval(async () => {
       if (document.hidden) return;
       try {
@@ -553,7 +622,79 @@ export default function Page() {
       }
     }, 5000);
     return () => clearInterval(poll);
-  }, [view]);
+  }, [view, adminTab]);
+
+  // Zero-MongoDB live stream subscription (SSE + snapshot fallback) in admin Live Stream Wall
+  useEffect(() => {
+    if (view !== 'admin' || adminTab !== 'stream') return;
+    if (streamPaused) {
+      setStreamStatus('paused');
+      return;
+    }
+
+    let closed = false;
+    let es = null;
+    let fallbackTimer = null;
+
+    const fetchSnapshot = async () => {
+      if (closed || document.hidden) return;
+      try {
+        const r = await fetch('/api/live-stream?mode=snapshot', { cache: 'no-store' });
+        if (!r.ok) return;
+        const j = await r.json();
+        if (!closed) {
+          setLiveStreams(j.streams || []);
+          setStreamNow(j.serverNow || Date.now());
+          setStreamStatus('snapshot');
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+
+    const startFallback = () => {
+      if (fallbackTimer || closed) return;
+      fetchSnapshot();
+      fallbackTimer = setInterval(fetchSnapshot, 4000);
+    };
+
+    if (typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource('/api/live-stream');
+        es.addEventListener('snapshot', (ev) => {
+          if (closed) return;
+          try {
+            const j = JSON.parse(ev.data);
+            setLiveStreams(j.streams || []);
+            setStreamNow(j.serverNow || Date.now());
+            setStreamStatus('sse');
+          } catch {
+            // Ignore malformed chunk
+          }
+        });
+        es.onerror = () => {
+          if (closed) return;
+          setStreamStatus('snapshot');
+          startFallback();
+        };
+      } catch {
+        startFallback();
+      }
+    } else {
+      startFallback();
+    }
+
+    const clock = setInterval(() => {
+      if (!closed) setStreamNow(Date.now());
+    }, 1000);
+
+    return () => {
+      closed = true;
+      es?.close();
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      clearInterval(clock);
+    };
+  }, [view, adminTab, streamPaused]);
 
   function getScheduleStatus() {
     if (!schedule || !schedule.configured) return 'unconfigured';
@@ -1002,13 +1143,43 @@ export default function Page() {
         helpedAreas: feedbackAreas,
         howItHelped: comment,
       });
-      apply(res);
+      if (res.questions) {
+        apply(res);
+      } else {
+        setCertLookup(res);
+      }
       setFeedbackModalOpen(false);
       await downloadCertificate(res);
     } catch (err) {
       setFeedbackError(err.message);
     } finally {
       setFeedbackBusy(false);
+    }
+  }
+
+  async function lookupCertificateByUsn(e) {
+    e.preventDefault();
+    setCertLookupError('');
+    setCertLookup(null);
+    const usn = certUsn.trim().toUpperCase();
+    if (!/^\d[A-Z]{2}\d{2}[A-Z]{2}\d{3}$/.test(usn)) {
+      setCertLookupError('Enter a valid USN (e.g. 1HK23CS001).');
+      return;
+    }
+    setCertLookupBusy(true);
+    try {
+      const res = await call('certificate-lookup', { usn });
+      setCertLookup(res);
+      if (res.feedbackRequired) {
+        setFeedbackError('');
+        setFeedbackModalOpen(true);
+      } else {
+        await downloadCertificate(res);
+      }
+    } catch (err) {
+      setCertLookupError(err.message);
+    } finally {
+      setCertLookupBusy(false);
     }
   }
 
@@ -1193,16 +1364,21 @@ export default function Page() {
       'score',
       'status',
       'reason',
-      'startedAt',
-      'submittedAt',
+      'startDateTime',
+      'endDateTime',
+      'warningsCount',
       'feedbackRating',
       'feedbackHelpfulness',
       'feedbackAreas',
       'feedbackComment',
-      'answers',
       'violations',
     ];
     const valueFor = (r, k) => {
+      if (k === 'startDateTime') return formatDateTime(r.startedAt);
+      if (k === 'endDateTime') {
+        return r.submittedAt ? formatDateTime(r.submittedAt) : 'In Progress';
+      }
+      if (k === 'warningsCount') return (r.violations || []).length;
       if (k === 'feedbackRating') return r.feedback?.overallRating ?? '';
       if (k === 'feedbackHelpfulness') return r.feedback?.placementHelpfulness ?? '';
       if (k === 'feedbackAreas') return (r.feedback?.helpedAreas || []).join('; ');
@@ -1344,6 +1520,78 @@ export default function Page() {
                   <h3>{x}</h3>
                 </article>
               ))}
+            </section>
+
+            <section className="panel" style={{ marginTop: 28 }}>
+              <div className="split">
+                <div>
+                  <h2 style={{ margin: '0 0 6px' }}>Download Your Certificate</h2>
+                  <p className="muted" style={{ margin: 0 }}>
+                    Already completed the assessment? Enter your USN to download your digitally
+                    verified certificate.
+                  </p>
+                </div>
+              </div>
+              <form onSubmit={lookupCertificateByUsn} style={{ marginTop: 14 }}>
+                <div className="actions">
+                  <input
+                    value={certUsn}
+                    onChange={(e) => setCertUsn(e.target.value.toUpperCase())}
+                    placeholder="Enter USN (e.g. 1HK23CS001)"
+                    maxLength={12}
+                    required
+                    style={{ flex: '1 1 240px', maxWidth: 320 }}
+                  />
+                  <button type="submit" disabled={certLookupBusy}>
+                    {certLookupBusy ? 'Checking USN…' : 'Get Certificate'}
+                  </button>
+                </div>
+              </form>
+              {certLookupError && (
+                <p role="alert" className="alert" style={{ marginTop: 12, marginBottom: 0 }}>
+                  {certLookupError}
+                </p>
+              )}
+              {certLookup?.attempt && (
+                <div className="feedback-banner" style={{ marginTop: 14, marginBottom: 0 }}>
+                  <div className="split">
+                    <div>
+                      <strong>{certLookup.attempt.name}</strong> ({certLookup.attempt.usn} · Section{' '}
+                      {certLookup.attempt.section}) — Score:{' '}
+                      <strong>
+                        {certLookup.attempt.score} / {certLookup.total}
+                      </strong>
+                    </div>
+                    <div className="actions">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (certLookup.attempt.feedback) {
+                            downloadCertificate(certLookup);
+                          } else {
+                            setFeedbackError('');
+                            setFeedbackModalOpen(true);
+                          }
+                        }}
+                      >
+                        {certLookup.attempt.feedback
+                          ? 'Download Certificate PDF'
+                          : 'Complete Feedback & Download'}
+                      </button>
+                      {certLookup.attempt.verifyId && (
+                        <a
+                          className="btn-link outline"
+                          href={`/verify?id=${encodeURIComponent(certLookup.attempt.verifyId)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Verify Page
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
           </>
         )}
@@ -1669,135 +1917,6 @@ export default function Page() {
                 </div>
               )}
             </section>
-
-            {feedbackModalOpen && (
-              <div className="overlay" role="dialog" aria-modal="true" aria-labelledby="fb-title">
-                <div className="panel modal-panel">
-                  <div className="split">
-                    <div>
-                      <small>PRE-CERTIFICATE FEEDBACK</small>
-                      <h2 id="fb-title" style={{ margin: '4px 0 6px' }}>
-                        NPTEL Software Engineering · Placement Readiness
-                      </h2>
-                    </div>
-                    <button
-                      type="button"
-                      className="plain"
-                      disabled={feedbackBusy}
-                      onClick={() => setFeedbackModalOpen(false)}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                  <p className="muted" style={{ marginTop: 0 }}>
-                    This assessment features <strong>NPTEL Software Engineering</strong> content
-                    curated for <strong>placement readiness</strong>. Before downloading your
-                    certificate, please share how this content has helped you.
-                  </p>
-                  {feedbackError && (
-                    <p role="alert" className="alert">
-                      {feedbackError}
-                    </p>
-                  )}
-                  <form onSubmit={submitFeedback}>
-                    <div>
-                      <strong style={{ display: 'block', marginBottom: 8 }}>
-                        1. How would you rate this NPTEL Software Engineering content for placement
-                        readiness? *
-                      </strong>
-                      <div className="rating-row">
-                        {[
-                          [1, '1 · Poor'],
-                          [2, '2 · Fair'],
-                          [3, '3 · Good'],
-                          [4, '4 · Very Good'],
-                          [5, '5 · Excellent'],
-                        ].map(([val, label]) => (
-                          <button
-                            key={val}
-                            type="button"
-                            className={`rating-btn ${feedbackRating === val ? 'chosen' : ''}`}
-                            onClick={() => setFeedbackRating(val)}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <label>
-                      <strong>
-                        2. How much did this NPTEL Software Engineering content help your placement
-                        readiness? *
-                      </strong>
-                      <select
-                        value={feedbackHelpfulness}
-                        onChange={(e) => setFeedbackHelpfulness(e.target.value)}
-                        required
-                      >
-                        <option value="">Select an option</option>
-                        {PLACEMENT_HELPFULNESS_OPTIONS.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <div>
-                      <strong style={{ display: 'block', marginBottom: 6 }}>
-                        3. Which placement-readiness skills did this NPTEL Software Engineering
-                        content help strengthen? *
-                      </strong>
-                      {FEEDBACK_AREA_OPTIONS.map((area) => (
-                        <label
-                          key={area}
-                          className={`option ${feedbackAreas.includes(area) ? 'chosen' : ''}`}
-                          style={{ margin: '6px 0', padding: '10px 12px' }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={feedbackAreas.includes(area)}
-                            onChange={() => toggleFeedbackArea(area)}
-                          />
-                          {area}
-                        </label>
-                      ))}
-                    </div>
-
-                    <label>
-                      <strong>
-                        4. How has this NPTEL Software Engineering content helped you prepare for
-                        placements and technical interviews? *
-                      </strong>
-                      <textarea
-                        value={feedbackComment}
-                        onChange={(e) => setFeedbackComment(e.target.value)}
-                        placeholder="Share how this NPTEL Software Engineering content improved your concepts or placement readiness..."
-                        maxLength={1000}
-                        required
-                      />
-                    </label>
-
-                    <div className="actions">
-                      <button type="submit" disabled={feedbackBusy}>
-                        {feedbackBusy
-                          ? 'Saving feedback & generating certificate…'
-                          : 'Submit Feedback & Download Certificate'}
-                      </button>
-                      <button
-                        type="button"
-                        className="outline"
-                        disabled={feedbackBusy}
-                        onClick={() => setFeedbackModalOpen(false)}
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              </div>
-            )}
             <h2>Assessment report & detailed answers</h2>
             {data.questions.map((item, idx) => {
               const outcome = getQuestionOutcome(item);
@@ -1897,21 +2016,168 @@ export default function Page() {
 
         {view === 'admin' && (
           <>
+            <div className="split" style={{ marginBottom: 16 }}>
+              <div className="admin-tabs" style={{ marginBottom: 0 }}>
+                <button
+                  type="button"
+                  className={`admin-tab ${adminTab === 'overview' ? 'active' : ''}`}
+                  onClick={() => setAdminTab('overview')}
+                >
+                  Overview & Student Records
+                </button>
+                <button
+                  type="button"
+                  className={`admin-tab ${adminTab === 'stream' ? 'active' : ''}`}
+                  onClick={() => setAdminTab('stream')}
+                >
+                  Live Camera Stream Wall (
+                  {adminTab === 'stream'
+                    ? liveStreams.length
+                    : rows.filter((r) => r.status === 'active').length}
+                  )
+                </button>
+              </div>
+              <button
+                className="outline"
+                onClick={async () => {
+                  await call('logout');
+                  R([]);
+                  setLiveStreams([]);
+                  setAdminTab('overview');
+                  E('');
+                  V('home');
+                  loadSchedule();
+                }}
+              >
+                Sign out
+              </button>
+            </div>
+
+            {adminTab === 'stream' && (
+              <section className="panel">
+                <div className="split">
+                  <div>
+                    <h2>Live Student Camera Stream (No MongoDB)</h2>
+                    <p className="muted" style={{ margin: 0 }}>
+                      Real-time in-memory stream of all active students taking the exam (zero
+                      MongoDB reads/writes).
+                    </p>
+                  </div>
+                  <div className="actions">
+                    <span
+                      className={`badge ${streamStatus === 'sse' || streamStatus === 'snapshot' ? 'ok' : 'warn'}`}
+                      style={{ marginBottom: 0 }}
+                    >
+                      {streamStatus === 'sse'
+                        ? 'LIVE SSE CONNECTED · NO DB'
+                        : streamStatus === 'snapshot'
+                          ? 'LIVE STREAM POLLING · NO DB'
+                          : streamStatus === 'paused'
+                            ? 'STREAM PAUSED'
+                            : 'CONNECTING…'}
+                    </span>
+                    <button
+                      type="button"
+                      className="outline"
+                      onClick={() => setStreamPaused((x) => !x)}
+                    >
+                      {streamPaused ? 'Resume Stream' : 'Pause Stream'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="actions" style={{ marginTop: 14 }}>
+                  <select value={section} onChange={(e) => F(e.target.value)}>
+                    {['all', 'A', 'B', 'C'].map((x) => (
+                      <option key={x} value={x}>
+                        {x === 'all' ? 'All Sections' : `Section ${x}`}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="muted">
+                    Showing{' '}
+                    <strong>
+                      {liveStreams.filter((s) => section === 'all' || s.section === section).length}
+                    </strong>{' '}
+                    live student streams
+                  </span>
+                </div>
+
+                <div className="feedback-banner" style={{ marginTop: 14, marginBottom: 0 }}>
+                  <strong>Capacity & Architecture:</strong> Each live student sends a ~5 KB camera
+                  frame every 4 seconds into server memory (~1.25 KB/s per student, 0 MongoDB
+                  operations). A single persistent Node.js server handles ~150–300 concurrent
+                  live-streamed students cleanly.
+                </div>
+
+                {liveStreams.filter((s) => section === 'all' || s.section === section).length === 0 ? (
+                  <p className="muted" style={{ marginTop: 18, marginBottom: 0 }}>
+                    No active students streaming right now
+                    {section !== 'all' ? ` in Section ${section}` : ''}. Live camera feeds appear
+                    here automatically as soon as students start the exam.
+                  </p>
+                ) : (
+                  <div className="stream-grid">
+                    {liveStreams
+                      .filter((s) => section === 'all' || s.section === section)
+                      .map((s) => {
+                        const ageSec = Math.max(0, Math.round((streamNow - s.updatedAt) / 1000));
+                        const hasAlert = !s.focused || !s.fullscreen || !s.camOn;
+                        return (
+                          <div key={s.usn} className={`stream-card ${hasAlert ? 'alert' : ''}`}>
+                            <div className="stream-video-box">
+                              {s.camOn && s.frame ? (
+                                <img src={s.frame} alt={`${s.name} live feed`} />
+                              ) : (
+                                <div className="stream-placeholder">
+                                  {s.camOn ? 'Waiting for first frame…' : 'CAMERA OFF'}
+                                </div>
+                              )}
+                              <span className="stream-live-tag">
+                                <i className="cam-dot" /> LIVE · {ageSec}s
+                              </span>
+                            </div>
+                            <div>
+                              <strong>{s.name}</strong>
+                              <div className="muted" style={{ fontSize: 12 }}>
+                                {s.usn} · Section {s.section}
+                              </div>
+                            </div>
+                            <div className="stream-meta">
+                              <span>
+                                <strong>
+                                  Q {Math.min((s.index || 0) + 1, s.total || 50)} / {s.total || 50}
+                                </strong>
+                              </span>
+                              <span>Warnings: {s.warnings || 0}/5</span>
+                            </div>
+                            <div className="stream-meta">
+                              <span
+                                className={`badge ${s.camOn ? 'ok' : 'bad'}`}
+                                style={{ marginBottom: 0 }}
+                              >
+                                {s.camOn ? 'CAM ON' : 'CAM OFF'}
+                              </span>
+                              <span
+                                className={`badge ${s.focused && s.fullscreen ? 'ok' : 'warn'}`}
+                                style={{ marginBottom: 0 }}
+                              >
+                                {!s.focused ? 'Focus Lost' : !s.fullscreen ? 'No Fullscreen' : 'Focused'}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {adminTab === 'overview' && (
+              <>
             <section className="panel">
               <div className="split">
                 <h2>Exam schedule (50-minute window)</h2>
-                <button
-                  className="outline"
-                  onClick={async () => {
-                    await call('logout');
-                    R([]);
-                    E('');
-                    V('home');
-                    loadSchedule();
-                  }}
-                >
-                  Sign out
-                </button>
               </div>
               <p className="muted">
                 Students cannot start until a start date and time is set. The exam runs for 50
@@ -2100,6 +2366,8 @@ export default function Page() {
                         'Email',
                         'Score',
                         'Status',
+                        'Start Time',
+                        'End Time',
                         'Warnings',
                         'Feedback',
                       ].map((x) => (
@@ -2116,6 +2384,8 @@ export default function Page() {
                         <td>{r.email}</td>
                         <td>{r.score ?? '—'}</td>
                         <td>{r.status}</td>
+                        <td>{formatDateTime(r.startedAt)}</td>
+                        <td>{r.submittedAt ? formatDateTime(r.submittedAt) : 'In Progress'}</td>
                         <td>{(r.violations || []).length}</td>
                         <td>
                           {r.feedback
@@ -2205,7 +2475,137 @@ export default function Page() {
                 </div>
               )}
             </section>
+              </>
+            )}
           </>
+        )}
+        {feedbackModalOpen && (
+          <div className="overlay" role="dialog" aria-modal="true" aria-labelledby="fb-title">
+            <div className="panel modal-panel">
+              <div className="split">
+                <div>
+                  <small>PRE-CERTIFICATE FEEDBACK</small>
+                  <h2 id="fb-title" style={{ margin: '4px 0 6px' }}>
+                    NPTEL Software Engineering · Placement Readiness
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  className="plain"
+                  disabled={feedbackBusy}
+                  onClick={() => setFeedbackModalOpen(false)}
+                >
+                  ✕
+                </button>
+              </div>
+              <p className="muted" style={{ marginTop: 0 }}>
+                This assessment features <strong>NPTEL Software Engineering</strong> content
+                curated for <strong>placement readiness</strong>. Before downloading your
+                certificate, please share how this content has helped you.
+              </p>
+              {feedbackError && (
+                <p role="alert" className="alert">
+                  {feedbackError}
+                </p>
+              )}
+              <form onSubmit={submitFeedback}>
+                <div>
+                  <strong style={{ display: 'block', marginBottom: 8 }}>
+                    1. How would you rate this NPTEL Software Engineering content for placement
+                    readiness? *
+                  </strong>
+                  <div className="rating-row">
+                    {[
+                      [1, '1 · Poor'],
+                      [2, '2 · Fair'],
+                      [3, '3 · Good'],
+                      [4, '4 · Very Good'],
+                      [5, '5 · Excellent'],
+                    ].map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className={`rating-btn ${feedbackRating === val ? 'chosen' : ''}`}
+                        onClick={() => setFeedbackRating(val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label>
+                  <strong>
+                    2. How much did this NPTEL Software Engineering content help your placement
+                    readiness? *
+                  </strong>
+                  <select
+                    value={feedbackHelpfulness}
+                    onChange={(e) => setFeedbackHelpfulness(e.target.value)}
+                    required
+                  >
+                    <option value="">Select an option</option>
+                    {PLACEMENT_HELPFULNESS_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div>
+                  <strong style={{ display: 'block', marginBottom: 6 }}>
+                    3. Which placement-readiness skills did this NPTEL Software Engineering content
+                    help strengthen? *
+                  </strong>
+                  {FEEDBACK_AREA_OPTIONS.map((area) => (
+                    <label
+                      key={area}
+                      className={`option ${feedbackAreas.includes(area) ? 'chosen' : ''}`}
+                      style={{ margin: '6px 0', padding: '10px 12px' }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={feedbackAreas.includes(area)}
+                        onChange={() => toggleFeedbackArea(area)}
+                      />
+                      {area}
+                    </label>
+                  ))}
+                </div>
+
+                <label>
+                  <strong>
+                    4. How has this NPTEL Software Engineering content helped you prepare for
+                    placements and technical interviews? *
+                  </strong>
+                  <textarea
+                    value={feedbackComment}
+                    onChange={(e) => setFeedbackComment(e.target.value)}
+                    placeholder="Share how this NPTEL Software Engineering content improved your concepts or placement readiness..."
+                    maxLength={1000}
+                    required
+                  />
+                </label>
+
+                <div className="actions">
+                  <button type="submit" disabled={feedbackBusy}>
+                    {feedbackBusy
+                      ? 'Saving feedback & generating certificate…'
+                      : 'Submit Feedback & Download Certificate'}
+                  </button>
+                  <button
+                    type="button"
+                    className="outline"
+                    disabled={feedbackBusy}
+                    onClick={() => setFeedbackModalOpen(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
         )}
       </main>
       <footer>

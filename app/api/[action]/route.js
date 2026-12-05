@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import QRCode from 'qrcode';
 import { getDb, isDbUnavailableError } from '../../../lib/mongodb';
@@ -17,6 +17,8 @@ const ALLOWED_ACTIONS = new Set([
   'start',
   'state',
   'heartbeat',
+  'live-frame',
+  'certificate-lookup',
   'answer',
   'violation',
   'submit',
@@ -42,6 +44,95 @@ const FEEDBACK_AREA_OPTIONS = new Set([
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const token = () => randomBytes(32).toString('hex');
 const equal = (a, b) => timingSafeEqual(Buffer.from(hash(a)), Buffer.from(hash(b)));
+
+const globalForLive = globalThis;
+if (!globalForLive._agileLiveStreams) {
+  globalForLive._agileLiveStreams = new Map();
+}
+if (!globalForLive._agileLiveListeners) {
+  globalForLive._agileLiveListeners = new Set();
+}
+if (!globalForLive._agileLiveFallbackSecret) {
+  globalForLive._agileLiveFallbackSecret = randomBytes(32).toString('hex');
+}
+
+function getLiveSigningSecret() {
+  const seed = `${process.env.ADMIN_PASSWORD || ''}|${process.env.MONGODB_URI || ''}`;
+  return seed !== '|' ? hash(seed) : globalForLive._agileLiveFallbackSecret;
+}
+
+function signLiveToken(payload) {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = createHmac('sha256', getLiveSigningSecret()).update(encoded).digest('hex');
+  return `${encoded}.${sig}`;
+}
+
+function verifyLiveToken(raw) {
+  if (typeof raw !== 'string') return null;
+  const dot = raw.indexOf('.');
+  if (dot <= 0) return null;
+  const encoded = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const expected = createHmac('sha256', getLiveSigningSecret()).update(encoded).digest('hex');
+  if (sig.length !== expected.length) return null;
+  if (!timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || !parsed.exp || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function getLiveSnapshot(now = Date.now()) {
+  const cutoff = now - 45000;
+  const list = [];
+  for (const [key, entry] of globalForLive._agileLiveStreams.entries()) {
+    if (!entry || entry.updatedAt < cutoff) {
+      globalForLive._agileLiveStreams.delete(key);
+    } else {
+      list.push(entry);
+    }
+  }
+  return list.sort((a, b) => a.section.localeCompare(b.section) || a.usn.localeCompare(b.usn));
+}
+
+function broadcastLiveSnapshot() {
+  const now = Date.now();
+  const payload = `event: snapshot\ndata: ${JSON.stringify({
+    streams: getLiveSnapshot(now),
+    serverNow: now,
+  })}\n\n`;
+  for (const send of globalForLive._agileLiveListeners) {
+    try {
+      send(payload);
+    } catch {
+      globalForLive._agileLiveListeners.delete(send);
+    }
+  }
+}
+
+function scheduleLiveBroadcast() {
+  if (globalForLive._agileLiveTimer) return;
+  const elapsed = Date.now() - (globalForLive._agileLiveLastPush || 0);
+  const delay = elapsed >= 700 ? 0 : 700 - elapsed;
+  globalForLive._agileLiveTimer = setTimeout(() => {
+    globalForLive._agileLiveTimer = null;
+    globalForLive._agileLiveLastPush = Date.now();
+    broadcastLiveSnapshot();
+  }, delay);
+}
+
+function isValidLiveFrame(frame) {
+  return (
+    typeof frame === 'string' &&
+    frame.length <= 50000 &&
+    /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(frame)
+  );
+}
 
 function shuffleArray(items) {
   const arr = [...items];
@@ -201,6 +292,58 @@ export async function GET(req, { params }) {
     const { action } = await params;
     const now = Date.now();
 
+    if (action === 'live-stream') {
+      const adminSession = verifyLiveToken(req.cookies.get('live_admin')?.value);
+      if (adminSession?.role !== 'admin') {
+        return reply({ error: 'Admin login required for live stream' }, 401);
+      }
+
+      if (req.nextUrl.searchParams.get('mode') === 'snapshot') {
+        return reply({ streams: getLiveSnapshot(now), serverNow: now, storage: 'memory-no-db' });
+      }
+
+      const encoder = new TextEncoder();
+      let cleanup = null;
+      const stream = new ReadableStream({
+        start(controller) {
+          const send = (chunkText) => {
+            controller.enqueue(encoder.encode(chunkText));
+          };
+          const initial = `event: snapshot\ndata: ${JSON.stringify({
+            streams: getLiveSnapshot(Date.now()),
+            serverNow: Date.now(),
+          })}\n\n`;
+          send(initial);
+          globalForLive._agileLiveListeners.add(send);
+
+          const pingTimer = setInterval(() => {
+            try {
+              send(': ping\n\n');
+            } catch {
+              cleanup?.();
+            }
+          }, 15000);
+
+          cleanup = () => {
+            clearInterval(pingTimer);
+            globalForLive._agileLiveListeners.delete(send);
+          };
+          req.signal?.addEventListener('abort', cleanup, { once: true });
+        },
+        cancel() {
+          cleanup?.();
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        },
+      });
+    }
+
     if (action === 'health') {
       const db = await getDb({ withIndexes: true });
       await db.command({ ping: 1 });
@@ -314,6 +457,31 @@ export async function POST(req, { params }) {
       return reply({ error: 'Invalid JSON payload' }, 400);
     }
 
+    if (action === 'live-frame') {
+      const studentSession = verifyLiveToken(req.cookies.get('live_student')?.value);
+      if (studentSession?.role !== 'student' || !studentSession.usn) {
+        return reply({ error: 'Active exam stream session required' }, 401);
+      }
+      const frame = isValidLiveFrame(body.frame) ? body.frame : '';
+      const entry = {
+        usn: studentSession.usn,
+        name: studentSession.name,
+        email: studentSession.email,
+        section: studentSession.section,
+        index: Math.max(0, Number(body.index) || 0),
+        total: Math.max(1, Number(body.total) || studentSession.total || 50),
+        camOn: Boolean(body.camOn),
+        focused: body.focused !== false,
+        fullscreen: Boolean(body.fullscreen),
+        warnings: Math.max(0, Number(body.warnings) || 0),
+        frame,
+        updatedAt: Date.now(),
+      };
+      globalForLive._agileLiveStreams.set(studentSession.usn, entry);
+      scheduleLiveBroadcast();
+      return reply({ ok: true, serverNow: entry.updatedAt, storage: 'memory-no-db' });
+    }
+
     const db = await getDb();
     const attempts = db.collection('attempts');
     const questions = db.collection('questions');
@@ -332,7 +500,13 @@ export async function POST(req, { params }) {
       }
       const adminToken = token();
       await admins.insertOne({ _id: hash(adminToken), expiresAt: new Date(now + 86400000) });
-      return setCookie(reply({ ok: true }), req, 'admin', adminToken);
+      const res = setCookie(reply({ ok: true }), req, 'admin', adminToken);
+      return setCookie(
+        res,
+        req,
+        'live_admin',
+        signLiveToken({ role: 'admin', exp: now + 86400000 })
+      );
     }
 
     if (action === 'admin-data') {
@@ -347,7 +521,11 @@ export async function POST(req, { params }) {
           .toArray(),
         settings.findOne({ _id: 'examConfig' }),
       ]);
-      return reply({ rows, schedule: buildSchedulePayload(cfg, now), serverNow: now });
+      const res = reply({ rows, schedule: buildSchedulePayload(cfg, now), serverNow: now });
+      if (!verifyLiveToken(req.cookies.get('live_admin')?.value)) {
+        setCookie(res, req, 'live_admin', signLiveToken({ role: 'admin', exp: now + 86400000 }));
+      }
+      return res;
     }
 
     if (action === 'admin-schedule') {
@@ -417,7 +595,8 @@ export async function POST(req, { params }) {
       if (adminToken) {
         await admins.deleteOne({ _id: hash(adminToken) });
       }
-      return setCookie(reply({ ok: true }), req, 'admin', '', 0);
+      const res = setCookie(reply({ ok: true }), req, 'admin', '', 0);
+      return setCookie(res, req, 'live_admin', '', 0);
     }
 
     if (action === 'start') {
@@ -519,17 +698,127 @@ export async function POST(req, { params }) {
         throw err;
       }
 
-      return setCookie(reply({ ok: true }), req, 'student', studentToken);
+      const res = setCookie(reply({ ok: true }), req, 'student', studentToken);
+      return setCookie(
+        res,
+        req,
+        'live_student',
+        signLiveToken({
+          role: 'student',
+          usn,
+          name,
+          email,
+          section,
+          total: qs.length,
+          exp: now + 86400000,
+        })
+      );
+    }
+
+    if (action === 'certificate-lookup') {
+      const usn = String(body.usn || '').trim().toUpperCase();
+      if (!/^\d[A-Z]{2}\d{2}[A-Z]{2}\d{3}$/.test(usn)) {
+        return reply({ error: 'Enter a valid USN (e.g. 1HK23CS001)' }, 400);
+      }
+      const found = await attempts.findOne({ usn });
+      if (!found) {
+        return reply({ error: 'No assessment record found for this USN.' }, 404);
+      }
+      if (found.status !== 'submitted') {
+        return reply(
+          { error: 'Assessment is still in progress. Complete and submit the assessment first.' },
+          403
+        );
+      }
+      const unlockAt = found.resultsAt || found.examEndAt || 0;
+      if (unlockAt && now < unlockAt) {
+        return reply(
+          {
+            error:
+              'Certificates unlock after the 50-minute assessment window ends (or when declared early by admin).',
+          },
+          403
+        );
+      }
+
+      let verifyId = found.verifyId;
+      let verifyUrl = found.verifyUrl;
+      let qrCode = found.qrCode;
+      if (!verifyId || !qrCode) {
+        verifyId = verifyId || randomBytes(12).toString('hex');
+        const origin = getRequestOrigin(req);
+        const verifyPath = `/verify?id=${encodeURIComponent(verifyId)}`;
+        verifyUrl = origin ? `${origin}${verifyPath}` : verifyPath;
+        qrCode = await QRCode.toDataURL(verifyUrl, {
+          width: 280,
+          margin: 1,
+          color: { dark: '#0b253c', light: '#ffffff' },
+        });
+        await attempts.updateOne(
+          { _id: found._id },
+          { $set: { verifyId, verifyUrl, qrCode } }
+        );
+      }
+
+      const total = found.total || found.order?.length || 50;
+      const certAttempt = {
+        name: found.name,
+        usn: found.usn,
+        section: found.section,
+        score: found.score ?? 0,
+        total,
+        status: 'submitted',
+        submittedAt: found.submittedAt,
+        verifyId,
+        verifyUrl: verifyUrl || '',
+        qrCode: qrCode || '',
+        photo: found.photo || '',
+        feedback: found.feedback || null,
+      };
+      const res = reply({
+        ok: true,
+        attempt: certAttempt,
+        total,
+        feedbackRequired: !found.feedback,
+      });
+      if (!found.feedback) {
+        setCookie(
+          res,
+          req,
+          'cert_lookup',
+          signLiveToken({ role: 'cert_lookup', usn: found.usn, exp: now + 3600000 })
+        );
+      }
+      return res;
     }
 
     const studentToken = req.cookies.get('student')?.value;
-    if (!studentToken) {
-      return reply({ error: 'Start an assessment first' }, 401);
-    }
+    let attempt = null;
+    let fromCertLookup = false;
 
-    const attempt = await attempts.findOne({ _id: hash(studentToken) });
-    if (!attempt) {
-      return reply({ error: 'Session not found' }, 401);
+    if (studentToken) {
+      attempt = await attempts.findOne({ _id: hash(studentToken) });
+      if (!attempt) {
+        return reply({ error: 'Session not found' }, 401);
+      }
+    } else if (action === 'feedback') {
+      const certSession = verifyLiveToken(req.cookies.get('cert_lookup')?.value);
+      if (certSession?.role !== 'cert_lookup' || !certSession.usn) {
+        return reply({ error: 'Look up your USN first to submit feedback' }, 401);
+      }
+      attempt = await attempts.findOne({ usn: certSession.usn });
+      if (!attempt) {
+        return reply({ error: 'Assessment record not found' }, 404);
+      }
+      if (attempt.feedback) {
+        return reply(
+          { error: 'Feedback already submitted for this USN. Download your certificate directly.' },
+          409
+        );
+      }
+      fromCertLookup = true;
+    } else {
+      return reply({ error: 'Start an assessment first' }, 401);
     }
 
     if (action === 'heartbeat') {
@@ -567,6 +856,9 @@ export async function POST(req, { params }) {
       attempt.submittedAt = now;
       attempt.examEndAt = examEndAt;
       attempt.resultsAt = resultsAt;
+      if (globalForLive._agileLiveStreams.delete(attempt.usn)) {
+        scheduleLiveBroadcast();
+      }
       if (!attempt.verifyId) {
         attempt.verifyId = randomBytes(12).toString('hex');
       }
@@ -799,6 +1091,30 @@ export async function POST(req, { params }) {
       attempt;
 
     if (attempt.status === 'submitted') {
+      if (fromCertLookup) {
+        const total = attempt.total || order?.length || 50;
+        const res = reply({
+          ok: true,
+          attempt: {
+            name: attempt.name,
+            usn: attempt.usn,
+            section: attempt.section,
+            score: attempt.score ?? 0,
+            total,
+            status: 'submitted',
+            submittedAt: attempt.submittedAt,
+            verifyId: attempt.verifyId,
+            verifyUrl: attempt.verifyUrl || '',
+            qrCode: attempt.qrCode || '',
+            photo: photo || '',
+            feedback: attempt.feedback || null,
+          },
+          total,
+          feedbackRequired: false,
+          serverNow: now,
+        });
+        return setCookie(res, req, 'cert_lookup', '', 0);
+      }
       if (now < resultsAt) {
         return reply({
           attempt: {
@@ -855,13 +1171,30 @@ export async function POST(req, { params }) {
       ),
     };
 
-    return reply({
+    const res = reply({
       attempt: activeAttempt,
       question,
       total: attempt.order.length,
       examEndAt,
       serverNow: now,
     });
+    if (!verifyLiveToken(req.cookies.get('live_student')?.value)) {
+      setCookie(
+        res,
+        req,
+        'live_student',
+        signLiveToken({
+          role: 'student',
+          usn: attempt.usn,
+          name: attempt.name,
+          email: attempt.email,
+          section: attempt.section,
+          total: attempt.order.length,
+          exp: now + 86400000,
+        })
+      );
+    }
+    return res;
   } catch (err) {
     console.error(err);
     if (isDbUnavailableError(err)) {
