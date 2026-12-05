@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import QRCode from 'qrcode';
 import { getDb, isDbUnavailableError } from '../../../lib/mongodb';
@@ -16,15 +16,51 @@ const ALLOWED_ACTIONS = new Set([
   'logout',
   'start',
   'state',
+  'heartbeat',
   'answer',
   'violation',
   'submit',
+  'feedback',
   'ai',
+]);
+
+const FEEDBACK_HELPFULNESS_OPTIONS = new Set([
+  'Significantly helped',
+  'Moderately helped',
+  'Slightly helped',
+  'Did not help',
+]);
+
+const FEEDBACK_AREA_OPTIONS = new Set([
+  'SDLC & Agile methodologies',
+  'UML & system modeling',
+  'Software testing & QA',
+  'Project planning & estimation',
+  'Technical interview confidence',
 ]);
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const token = () => randomBytes(32).toString('hex');
 const equal = (a, b) => timingSafeEqual(Buffer.from(hash(a)), Buffer.from(hash(b)));
+
+function shuffleArray(items) {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function deterministicShuffleOptions(options, seed) {
+  const arr = [...options];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const digest = createHash('sha256').update(`${seed}:${i}`).digest();
+    const j = digest.readUInt32BE(0) % (i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
 
 const reply = (data, status = 200) =>
   NextResponse.json(data, {
@@ -96,6 +132,42 @@ function isValidPhotoDataUrl(photo) {
     photo.length <= 350000 &&
     /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(photo)
   );
+}
+
+function validateFeedback(body) {
+  const overallRating = Number(body.overallRating);
+  if (!Number.isInteger(overallRating) || overallRating < 1 || overallRating > 5) {
+    return { error: 'Please select a rating from 1 to 5.' };
+  }
+  const placementHelpfulness =
+    typeof body.placementHelpfulness === 'string' ? body.placementHelpfulness.trim() : '';
+  if (!FEEDBACK_HELPFULNESS_OPTIONS.has(placementHelpfulness)) {
+    return { error: 'Please select how helpful this NPTEL content was for placement readiness.' };
+  }
+  const rawAreas = Array.isArray(body.helpedAreas) ? body.helpedAreas : [];
+  const helpedAreas = [
+    ...new Set(
+      rawAreas
+        .filter((x) => typeof x === 'string')
+        .map((x) => x.trim())
+        .filter((x) => FEEDBACK_AREA_OPTIONS.has(x))
+    ),
+  ];
+  if (helpedAreas.length === 0) {
+    return { error: 'Please select at least one area where the NPTEL content helped you.' };
+  }
+  const howItHelped = typeof body.howItHelped === 'string' ? body.howItHelped.trim() : '';
+  if (howItHelped.length < 5 || howItHelped.length > 1000) {
+    return { error: 'Please share how it has helped you (5 to 1000 characters).' };
+  }
+  return {
+    feedback: {
+      overallRating,
+      placementHelpfulness,
+      helpedAreas,
+      howItHelped,
+    },
+  };
 }
 
 function buildSchedulePayload(cfg, now) {
@@ -275,7 +347,7 @@ export async function POST(req, { params }) {
           .toArray(),
         settings.findOne({ _id: 'examConfig' }),
       ]);
-      return reply({ rows, schedule: buildSchedulePayload(cfg, now) });
+      return reply({ rows, schedule: buildSchedulePayload(cfg, now), serverNow: now });
     }
 
     if (action === 'admin-schedule') {
@@ -337,7 +409,7 @@ export async function POST(req, { params }) {
         .find({}, { projection: { _id: 0, secret: 0, order: 0, photo: 0, qrCode: 0 } })
         .sort({ score: -1, usn: 1 })
         .toArray();
-      return reply({ ok: true, schedule: buildSchedulePayload(updatedCfg, now), rows });
+      return reply({ ok: true, schedule: buildSchedulePayload(updatedCfg, now), rows, serverNow: now });
     }
 
     if (action === 'logout') {
@@ -420,11 +492,15 @@ export async function POST(req, { params }) {
         email,
         usn,
         section,
-        order: qs.map((q) => q._id),
+        order: shuffleArray(qs.map((q) => q._id)),
         total: qs.length,
         index: 0,
         deadline: Math.min(now + 60000, examEndAt),
         startedAt: now,
+        lastSeenAt: now,
+        camOn: true,
+        liveFocused: true,
+        liveFullscreen: true,
         examStartAt: cfg.startAt,
         examEndAt,
         resultsAt: examEndAt,
@@ -454,6 +530,23 @@ export async function POST(req, { params }) {
     const attempt = await attempts.findOne({ _id: hash(studentToken) });
     if (!attempt) {
       return reply({ error: 'Session not found' }, 401);
+    }
+
+    if (action === 'heartbeat') {
+      if (attempt.status === 'active') {
+        await attempts.updateOne(
+          { _id: attempt._id, status: 'active' },
+          {
+            $set: {
+              lastSeenAt: now,
+              camOn: Boolean(body.camOn),
+              liveFocused: body.focused !== false,
+              liveFullscreen: Boolean(body.fullscreen),
+            },
+          }
+        );
+      }
+      return reply({ ok: true, status: attempt.status, serverNow: now });
     }
 
     const qs = await getAllQuestions();
@@ -589,6 +682,26 @@ export async function POST(req, { params }) {
           changed = true;
         }
       }
+    } else if (action === 'feedback') {
+      if (now < resultsAt) {
+        return reply(
+          { error: 'Feedback and certificates unlock after the 50-minute assessment window.' },
+          403
+        );
+      }
+      const validated = validateFeedback(body);
+      if (validated.error) {
+        return reply({ error: validated.error }, 400);
+      }
+      attempt.feedback = {
+        ...validated.feedback,
+        submittedAt: now,
+      };
+      changed = true;
+    }
+
+    if (action === 'feedback' && attempt.status !== 'submitted') {
+      return reply({ error: 'Available after assessment submission' }, 403);
     }
 
     if (changed) {
@@ -617,38 +730,65 @@ export async function POST(req, { params }) {
       if (!apiKey) {
         return reply({ error: 'AI not configured' }, 503);
       }
+      const correctOptions = (q.options || []).filter((o) => (q.correct || []).includes(o.id));
       const aiPayload = {
         question: q.question,
         type: q.type,
         options: q.options,
-        correct: q.correct,
-        solution: q.solution || '',
+        correctIds: q.correct,
+        correctAnswerText: correctOptions.map((o) => `${o.id}) ${o.text}`),
+        storedSolution: q.solution || '',
       };
-      const aiRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
-          messages: [
-            {
-              role: 'system',
-              content:
-                'Explain clearly why the correct option(s) are right and why the other options are wrong, in concise plain English.',
-            },
-            { role: 'user', content: JSON.stringify(aiPayload) },
-          ],
-          max_tokens: 500,
-        }),
-        signal: AbortSignal.timeout(8500),
-      });
-      if (!aiRes.ok) {
-        return reply({ error: 'AI unavailable' }, 502);
+      const candidateModels = [
+        ...new Set(
+          [
+            process.env.GROQ_MODEL?.trim(),
+            'openai/gpt-oss-120b',
+            'openai/gpt-oss-20b',
+            'qwen/qwen3.8-27b',
+            'llama-3.3-70b-versatile',
+          ].filter(Boolean)
+        ),
+      ];
+
+      let aiRes = null;
+      let aiData = null;
+      for (const model of candidateModels) {
+        aiRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are a Software Engineering tutor. Start with "Correct Answer: " followed by the exact correct option(s) from correctAnswerText (never contradict correctIds), then give a short 2-3 sentence explanation in plain English of why the correct answer is right and why the other options are wrong. Do not use markdown.',
+              },
+              { role: 'user', content: JSON.stringify(aiPayload) },
+            ],
+            max_tokens: 900,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        aiData = await aiRes.json().catch(() => null);
+        if (aiRes.ok && aiData?.choices?.[0]?.message?.content) {
+          break;
+        }
+        const errCode = aiData?.error?.code;
+        if (aiRes.status !== 404 && errCode !== 'model_not_found') {
+          break;
+        }
       }
-      const aiData = await aiRes.json();
-      const explanation = aiData?.choices?.[0]?.message?.content;
+
+      if (!aiRes?.ok) {
+        const msg = aiData?.error?.message || `AI request failed (${aiRes?.status || 502})`;
+        return reply({ error: msg }, 502);
+      }
+      const explanation = aiData?.choices?.[0]?.message?.content?.trim();
       if (!explanation) {
         return reply({ error: 'AI returned an empty explanation' }, 502);
       }
@@ -677,9 +817,12 @@ export async function POST(req, { params }) {
         });
       }
 
-      const orderSet = new Set(order || []);
+      const orderList = order || [];
+      const orderIndex = Object.fromEntries(orderList.map((id, idx) => [id, idx]));
+      const orderSet = new Set(orderList);
       const submittedQuestions = qs
         .filter((q) => orderSet.has(q._id))
+        .sort((x, y) => (orderIndex[x._id] ?? 0) - (orderIndex[y._id] ?? 0))
         .map(sanitizeSubmittedQuestion);
       return reply({
         attempt: { ...activeAttempt, photo, qrCode, verifyUrl },
@@ -702,8 +845,15 @@ export async function POST(req, { params }) {
       source: _source,
       sourceAnswer: _sourceAnswer,
       reviewNote: _reviewNote,
-      ...question
+      ...rawQuestion
     } = currentQuestion;
+    const question = {
+      ...rawQuestion,
+      options: deterministicShuffleOptions(
+        rawQuestion.options || [],
+        `${attempt.verifyId || attempt._id}:${rawQuestion._id}`
+      ),
+    };
 
     return reply({
       attempt: activeAttempt,

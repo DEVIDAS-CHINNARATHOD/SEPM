@@ -5,7 +5,7 @@ export default function NotFound() {
     <>
       <header>
         <strong>
-          SEPM Assessment <em>AI</em>
+          Agile Assessment <em>AI</em>
         </strong>
         <span>HKBK College of Engineering · BCS501</span>
       </header>

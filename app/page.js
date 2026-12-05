@@ -21,6 +21,143 @@ function toLocalInputValue(ms) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+const PLACEMENT_HELPFULNESS_OPTIONS = [
+  'Significantly helped',
+  'Moderately helped',
+  'Slightly helped',
+  'Did not help',
+];
+
+const FEEDBACK_AREA_OPTIONS = [
+  'SDLC & Agile methodologies',
+  'UML & system modeling',
+  'Software testing & QA',
+  'Project planning & estimation',
+  'Technical interview confidence',
+];
+
+function ProtectedCanvasText({
+  text,
+  watermark,
+  fontSize = 16,
+  fontWeight = '400',
+  lineHeight = 24,
+}) {
+  const wrapRef = useRef(null);
+  const canvasRef = useRef(null);
+  const [boxWidth, setBoxWidth] = useState(640);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.floor(el.clientWidth);
+      if (w > 40) setBoxWidth(w);
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const width = Math.max(180, boxWidth);
+    const padX = 2;
+    const padY = 4;
+    const maxW = Math.max(100, width - padX * 2);
+    const font = `${fontWeight} ${fontSize}px Arial, Helvetica, sans-serif`;
+    ctx.font = font;
+
+    const lines = [];
+    for (const para of String(text || '').split('\n')) {
+      const words = para.split(/\s+/).filter(Boolean);
+      if (!words.length) {
+        lines.push('');
+        continue;
+      }
+      let current = '';
+      for (const word of words) {
+        const candidate = current ? `${current} ${word}` : word;
+        if (ctx.measureText(candidate).width <= maxW) {
+          current = candidate;
+        } else if (!current) {
+          let chunk = '';
+          for (const ch of word) {
+            if (ctx.measureText(chunk + ch).width > maxW && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        } else {
+          lines.push(current);
+          current = word;
+        }
+      }
+      if (current) lines.push(current);
+    }
+    if (!lines.length) lines.push('');
+
+    const height = Math.max(lineHeight + padY * 2, lines.length * lineHeight + padY * 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(width * dpr);
+    canvas.height = Math.floor(height * dpr);
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    ctx.strokeStyle = 'rgba(0, 107, 54, 0.045)';
+    ctx.lineWidth = 1;
+    for (let x = -height; x < width + height; x += 28) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x + height * 0.6, height);
+      ctx.stroke();
+    }
+
+    if (watermark) {
+      ctx.save();
+      ctx.font = '700 14px Arial, Helvetica, sans-serif';
+      ctx.fillStyle = 'rgba(0, 107, 54, 0.16)';
+      ctx.translate(width / 2, height / 2);
+      ctx.rotate(-0.18);
+      const stepX = Math.max(220, ctx.measureText(watermark).width + 52);
+      for (let y = -height; y <= height; y += 40) {
+        for (let x = -width; x <= width; x += stepX) {
+          ctx.fillText(watermark, x, y);
+        }
+      }
+      ctx.restore();
+    }
+
+    ctx.font = font;
+    ctx.fillStyle = '#111827';
+    ctx.textBaseline = 'top';
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, padX, padY + idx * lineHeight);
+    });
+  }, [text, watermark, fontSize, fontWeight, lineHeight, boxWidth]);
+
+  return (
+    <span ref={wrapRef} className="canvas-text-wrap" aria-label="Protected assessment content">
+      <canvas ref={canvasRef} />
+    </span>
+  );
+}
+
 export default function Page() {
   const [view, V] = useState('home');
   const [data, D] = useState(null);
@@ -38,10 +175,20 @@ export default function Page() {
   const [ai, I] = useState({});
   const [aiStatus, setAiStatus] = useState({});
   const [warning, W] = useState('');
+  const [examFocused, setExamFocused] = useState(true);
+  const [adminNow, setAdminNow] = useState(Date.now());
 
   const [cameraOn, setCameraOn] = useState(false);
   const [photo, setPhoto] = useState('');
   const [cameraErr, setCameraErr] = useState('');
+
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [feedbackRating, setFeedbackRating] = useState(0);
+  const [feedbackHelpfulness, setFeedbackHelpfulness] = useState('');
+  const [feedbackAreas, setFeedbackAreas] = useState([]);
+  const [feedbackComment, setFeedbackComment] = useState('');
+  const [feedbackError, setFeedbackError] = useState('');
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
 
   const queue = useRef(Promise.resolve());
   const pendingCount = useRef(0);
@@ -310,6 +457,7 @@ export default function Page() {
   // Proctoring event listeners
   useEffect(() => {
     if (view !== 'exam') return;
+    setExamFocused(!document.hidden && document.hasFocus());
     const violation = (type) => {
       if (!active.current || Date.now() - lastViolationAt.current < 2200) return;
       lastViolationAt.current = Date.now();
@@ -317,23 +465,33 @@ export default function Page() {
       act('violation', { type });
     };
     const visibility = () => {
+      setExamFocused(!document.hidden && document.hasFocus());
       if (document.hidden) violation('Tab or app switched');
     };
     const full = () => {
       if (!document.fullscreenElement) violation('Fullscreen exited');
     };
-    const blur = () => violation('Window lost focus');
+    const blur = () => {
+      setExamFocused(false);
+      violation('Window lost focus');
+    };
+    const focus = () => {
+      setExamFocused(!document.hidden);
+    };
     const block = (e) => {
       e.preventDefault();
       violation(e.type + ' attempt');
     };
     const key = (e) => {
+      const lower = e.key.toLowerCase();
       if (
         e.key === 'F12' ||
-        ((e.ctrlKey || e.metaKey) && ['c', 'v', 'x', 'f', 'u'].includes(e.key.toLowerCase()))
+        e.key === 'PrintScreen' ||
+        ((e.ctrlKey || e.metaKey) && ['c', 'v', 'x', 'f', 'u', 'p', 's'].includes(lower)) ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && ['s', 'i', 'c', 'j'].includes(lower))
       ) {
         e.preventDefault();
-        violation('Restricted shortcut');
+        violation(e.key === 'PrintScreen' ? 'Screenshot attempt' : 'Restricted shortcut');
       }
     };
     const back = () => {
@@ -345,9 +503,10 @@ export default function Page() {
     document.addEventListener('visibilitychange', visibility);
     document.addEventListener('fullscreenchange', full);
     window.addEventListener('blur', blur);
+    window.addEventListener('focus', focus);
     window.addEventListener('popstate', back);
     document.addEventListener('keydown', key);
-    for (const x of ['copy', 'cut', 'paste', 'contextmenu']) {
+    for (const x of ['copy', 'cut', 'paste', 'contextmenu', 'dragstart']) {
       document.addEventListener(x, block);
     }
 
@@ -355,12 +514,45 @@ export default function Page() {
       document.removeEventListener('visibilitychange', visibility);
       document.removeEventListener('fullscreenchange', full);
       window.removeEventListener('blur', blur);
+      window.removeEventListener('focus', focus);
       window.removeEventListener('popstate', back);
       document.removeEventListener('keydown', key);
-      for (const x of ['copy', 'cut', 'paste', 'contextmenu']) {
+      for (const x of ['copy', 'cut', 'paste', 'contextmenu', 'dragstart']) {
         document.removeEventListener(x, block);
       }
     };
+  }, [view]);
+
+  // Live proctoring heartbeat during exam
+  useEffect(() => {
+    if (view !== 'exam') return;
+    const sendHeartbeat = () => {
+      call('heartbeat', {
+        camOn: cameraOn,
+        focused: examFocused,
+        fullscreen: Boolean(document.fullscreenElement),
+      }).catch(() => {});
+    };
+    sendHeartbeat();
+    const hb = setInterval(sendHeartbeat, 10000);
+    return () => clearInterval(hb);
+  }, [view, cameraOn, examFocused]);
+
+  // Live assessment monitor polling in admin dashboard
+  useEffect(() => {
+    if (view !== 'admin') return;
+    const poll = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const res = await call('admin-data');
+        if (res.rows) R(res.rows);
+        if (res.schedule) setSchedule(res.schedule);
+        if (res.serverNow) setAdminNow(res.serverNow);
+      } catch {
+        // Ignore transient polling errors
+      }
+    }, 5000);
+    return () => clearInterval(poll);
   }, [view]);
 
   function getScheduleStatus() {
@@ -412,6 +604,7 @@ export default function Page() {
       await call('admin-login', { password: new FormData(e.target).get('password') });
       const res = await call('admin-data');
       R(res.rows);
+      if (res.serverNow) setAdminNow(res.serverNow);
       if (res.schedule) {
         setSchedule(res.schedule);
         setScheduleInput(res.schedule.startAt ? toLocalInputValue(res.schedule.startAt) : '');
@@ -499,168 +692,324 @@ export default function Page() {
       : 'Detailed explanation not available.';
   }
 
-  async function downloadCertificate() {
-    const [{ jsPDF }, QRCode] = await Promise.all([import('jspdf'), import('qrcode')]);
+  async function downloadCertificate(targetData = data) {
+    const certData = targetData || data;
+    const certAttempt = certData?.attempt || a;
+    if (!certAttempt?.feedback) {
+      setFeedbackError('');
+      setFeedbackModalOpen(true);
+      return;
+    }
+    const [{ jsPDF }, QRCode, sealBytes] = await Promise.all([
+      import('jspdf'),
+      import('qrcode'),
+      fetch('/verified-seal.png')
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((buf) => (buf ? new Uint8Array(buf) : null))
+        .catch(() => null),
+    ]);
     const p = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
     const pageW = 297;
     const pageH = 210;
-    const total = data.total || a.total || data.questions.length;
-    const pct = total ? Math.round((a.score / total) * 100) : 0;
-    const verifyId = a.verifyId || `${a.usn}-${a.submittedAt}`;
+    const total = certData.total || certAttempt.total || certData.questions.length;
+    const pct = total ? Math.round((certAttempt.score / total) * 100) : 0;
+    const verifyId = certAttempt.verifyId || `${certAttempt.usn}-${certAttempt.submittedAt}`;
     const verifyUrl = `${window.location.origin}/verify?id=${encodeURIComponent(verifyId)}`;
     const qrDataUrl =
-      a.qrCode ||
+      certAttempt.qrCode ||
       (await QRCode.toDataURL(verifyUrl, {
         width: 280,
         margin: 1,
-        color: { dark: '#004d26', light: '#ffffff' },
+        color: { dark: '#0b253c', light: '#ffffff' },
       }));
 
-    p.setFillColor(253, 253, 250);
+    // Clean white base
+    p.setFillColor(255, 255, 255);
     p.rect(0, 0, pageW, pageH, 'F');
 
-    p.setDrawColor(0, 107, 54);
-    p.setLineWidth(2.2);
-    p.rect(8, 8, pageW - 16, pageH - 16);
+    // Subtle side wave lines (left & right decorative accents)
+    p.setDrawColor(235, 240, 244);
+    p.setLineWidth(0.35);
+    for (let k = 0; k < 6; k++) {
+      const steps = 20;
+      for (let s = 0; s < steps; s++) {
+        const t1 = s / steps;
+        const t2 = (s + 1) / steps;
+        const y1 = 56 + t1 * 96;
+        const y2 = 56 + t2 * 96;
+        const xL1 = 12 + k * 4.2 + Math.sin(t1 * Math.PI * 1.4 + k * 0.25) * 6.5;
+        const xL2 = 12 + k * 4.2 + Math.sin(t2 * Math.PI * 1.4 + k * 0.25) * 6.5;
+        p.line(xL1, y1, xL2, y2);
 
-    p.setDrawColor(184, 134, 11);
-    p.setLineWidth(0.7);
-    p.rect(12, 12, pageW - 24, pageH - 24);
-
-    p.setFillColor(0, 107, 54);
-    for (const [cx, cy] of [
-      [12, 12],
-      [pageW - 16, 12],
-      [12, pageH - 16],
-      [pageW - 16, pageH - 16],
-    ]) {
-      p.rect(cx, cy, 4, 4, 'F');
+        const xR1 = pageW - 12 - k * 4.2 - Math.sin(t1 * Math.PI * 1.4 + k * 0.25) * 6.5;
+        const xR2 = pageW - 12 - k * 4.2 - Math.sin(t2 * Math.PI * 1.4 + k * 0.25) * 6.5;
+        p.line(xR1, y1, xR2, y2);
+      }
     }
 
-    if (a.photo) {
-      const imgFormat = a.photo.startsWith('data:image/png') ? 'PNG' : 'JPEG';
-      p.setDrawColor(0, 107, 54);
-      p.setLineWidth(0.6);
-      p.rect(244, 18, 32, 32);
-      p.addImage(a.photo, imgFormat, 245, 19, 30, 30);
-      p.setFont('helvetica', 'bold');
-      p.setTextColor(75, 85, 99);
-      p.setFontSize(7);
-      p.text('CANDIDATE PHOTO', 260, 54.5, { align: 'center' });
-    }
+    // Thin lime outer border frame (10mm inset)
+    p.setDrawColor(154, 219, 52);
+    p.setLineWidth(0.55);
+    p.rect(10, 10, pageW - 20, pageH - 20);
 
-    p.setFont('times', 'bold');
-    p.setTextColor(0, 107, 54);
-    p.setFontSize(21);
-    p.text('HKBK COLLEGE OF ENGINEERING', pageW / 2, 29, { align: 'center' });
+    // Top-left geometric corner ribbons (lime + deep navy)
+    p.setFillColor(163, 230, 53);
+    p.triangle(0, 0, 54, 0, 0, 54, 'F');
+    p.setFillColor(11, 37, 60);
+    p.triangle(0, 14, 34, 0, 0, 44, 'F');
+    p.triangle(14, 0, 38, 0, 0, 38, 'F');
+    p.setFillColor(163, 230, 53);
+    p.triangle(20, 0, 34, 0, 16, 18, 'F');
+    p.setFillColor(11, 37, 60);
+    p.triangle(0, 36, 22, 16, 0, 48, 'F');
 
-    p.setFont('helvetica', 'normal');
-    p.setTextColor(75, 85, 99);
-    p.setFontSize(10);
-    p.text('Department of Computer Science & Engineering · Bengaluru', pageW / 2, 36, {
-      align: 'center',
-    });
+    // Bottom-right geometric corner ribbons (lime + deep navy)
+    p.setFillColor(163, 230, 53);
+    p.triangle(pageW, pageH, pageW - 60, pageH, pageW, pageH - 58, 'F');
+    p.setFillColor(255, 255, 255);
+    p.triangle(pageW - 44, pageH, pageW - 36, pageH, pageW - 36, pageH - 12, 'F');
+    p.setFillColor(11, 37, 60);
+    p.triangle(pageW, pageH - 12, pageW - 42, pageH, pageW, pageH - 50, 'F');
+    p.setFillColor(163, 230, 53);
+    p.triangle(pageW - 56, pageH, pageW - 34, pageH - 22, pageW - 30, pageH, 'F');
+    p.setFillColor(11, 37, 60);
+    p.triangle(pageW, pageH - 34, pageW - 24, pageH - 10, pageW, pageH - 52, 'F');
 
-    p.setDrawColor(184, 134, 11);
-    p.setLineWidth(0.5);
-    p.line(55, 42, pageW - 60, 42);
-
-    p.setFont('times', 'bold');
-    p.setTextColor(17, 24, 39);
-    p.setFontSize(27);
-    p.text('CERTIFICATE OF COMPLETION', pageW / 2, 57, { align: 'center' });
-
+    // Top header: Big HKBK + College of Engineering below + Dept of CSE on right | Agile Assessment AI
     p.setFont('helvetica', 'bold');
-    p.setTextColor(0, 107, 54);
-    p.setFontSize(10.5);
-    p.text('BCS501 · SOFTWARE ENGINEERING AND PROJECT MANAGEMENT', pageW / 2, 65, {
-      align: 'center',
-    });
+    p.setTextColor(11, 37, 60);
+    p.setFontSize(22);
+    p.text('HKBK', 71, 26, { align: 'center' });
+    p.setTextColor(55, 65, 81);
+    p.setFontSize(5.2);
+    p.text('COLLEGE OF ENGINEERING', 71, 30.8, { align: 'center' });
 
-    p.setFont('times', 'italic');
-    p.setTextColor(75, 85, 99);
-    p.setFontSize(13);
-    p.text('This is to proudly certify that', pageW / 2, 79, { align: 'center' });
-
-    p.setFont('times', 'bold');
-    p.setTextColor(0, 107, 54);
-    p.setFontSize(25);
-    p.text(a.name, pageW / 2, 92, { align: 'center' });
-
-    p.setDrawColor(184, 134, 11);
-    p.setLineWidth(0.5);
-    p.line(78, 96, pageW - 78, 96);
+    p.setDrawColor(156, 163, 175);
+    p.setLineWidth(0.35);
+    p.line(90, 18.5, 90, 33);
 
     p.setFont('helvetica', 'bold');
     p.setTextColor(31, 41, 55);
-    p.setFontSize(11);
-    p.text(`USN: ${a.usn}   |   Section: ${a.section}`, pageW / 2, 105, { align: 'center' });
+    p.setFontSize(7.4);
+    p.text('DEPARTMENT OF', 94, 21.8);
+    p.text('COMPUTER SCIENCE', 94, 25.8);
+    p.text('AND ENGINEERING', 94, 29.8);
 
+    p.setDrawColor(107, 114, 128);
+    p.setLineWidth(0.45);
+    p.line(136, 17, 136, 35);
+
+    // Small geometric emblem mark for Agile Assessment AI
+    p.setFillColor(11, 37, 60);
+    p.circle(147, 26, 5, 'F');
+    p.setFillColor(163, 230, 53);
+    p.triangle(144.2, 27.8, 147, 22.8, 149.8, 27.8, 'F');
+
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(17, 24, 39);
+    p.setFontSize(13);
+    p.text('Agile Assessment AI', 155, 25);
+    p.setFont('helvetica', 'normal');
+    p.setTextColor(75, 85, 99);
+    p.setFontSize(7.2);
+    p.text('BCS501 · SEPM ASSESSMENT', 155, 30.2);
+
+    // Candidate verification photo on top-right
+    if (certAttempt.photo) {
+      const imgFormat = certAttempt.photo.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+      p.setDrawColor(11, 37, 60);
+      p.setLineWidth(0.55);
+      p.rect(252, 16, 27, 27);
+      p.addImage(certAttempt.photo, imgFormat, 252.8, 16.8, 25.4, 25.4);
+      p.setFont('helvetica', 'bold');
+      p.setTextColor(75, 85, 99);
+      p.setFontSize(6.5);
+      p.text('CANDIDATE PHOTO', 265.5, 46.8, { align: 'center' });
+    }
+
+    // Main title: CERTIFICATE
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(17, 24, 39);
+    p.setFontSize(34);
+    p.text('CERTIFICATE', pageW / 2, 60, { align: 'center' });
+
+    // Side lime lines + slanted lime ribbon banner: OF COMPLETION
+    p.setDrawColor(163, 230, 53);
+    p.setLineWidth(0.75);
+    p.line(68, 69.5, 94, 69.5);
+    p.line(203, 69.5, 229, 69.5);
+
+    p.setFillColor(179, 236, 66);
+    p.triangle(98, 65, 204, 65, 94, 74, 'F');
+    p.triangle(204, 65, 200, 74, 94, 74, 'F');
+
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(17, 24, 39);
+    p.setFontSize(11);
+    p.text('O F   C O M P L E T I O N', pageW / 2, 71, { align: 'center' });
+
+    // Recipient intro + italic serif name
     p.setFont('helvetica', 'normal');
     p.setTextColor(55, 65, 81);
+    p.setFontSize(11.5);
+    p.text('This is to certify that', pageW / 2, 85, { align: 'center' });
+
+    p.setFont('times', 'bolditalic');
+    p.setTextColor(11, 37, 60);
+    p.setFontSize(26);
+    p.text(certAttempt.name, pageW / 2, 98, { align: 'center' });
+
+    // Lime rule below name
+    p.setDrawColor(163, 230, 53);
+    p.setLineWidth(0.55);
+    p.line(66, 102.5, 231, 102.5);
+
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(55, 65, 81);
+    p.setFontSize(9.5);
+    p.text(`USN: ${certAttempt.usn}   |   Section: ${certAttempt.section}`, pageW / 2, 108.5, {
+      align: 'center',
+    });
+
+    // Assessment completion statement
+    p.setFont('helvetica', 'normal');
+    p.setTextColor(31, 41, 55);
     p.setFontSize(11);
     p.text(
-      'has successfully completed the Software Engineering and Project Management assessment with a verified score of',
+      'has successfully completed the Software Engineering and Project Management (BCS501)',
       pageW / 2,
-      116,
+      117.5,
+      { align: 'center' }
+    );
+    p.text(
+      'assessment at the Department of Computer Science and Engineering,',
+      pageW / 2,
+      123.5,
+      { align: 'center' }
+    );
+    p.text(
+      `HKBK College of Engineering, Bengaluru, with a verified score of ${certAttempt.score} / ${total} (${pct}%).`,
+      pageW / 2,
+      129.5,
       { align: 'center' }
     );
 
-    p.setFillColor(238, 248, 242);
-    p.setDrawColor(0, 107, 54);
-    p.setLineWidth(0.6);
-    p.roundedRect(pageW / 2 - 42, 122, 84, 14, 2, 2, 'FD');
-    p.setFont('helvetica', 'bold');
-    p.setTextColor(0, 107, 54);
-    p.setFontSize(15);
-    p.text(`${a.score} / ${total}  (${pct}%)`, pageW / 2, 131.5, { align: 'center' });
-
-    const issuedDate = new Date(a.submittedAt).toLocaleDateString('en-IN', {
+    const issuedDate = new Date(certAttempt.submittedAt).toLocaleDateString('en-IN', {
       year: 'numeric',
-      month: 'short',
+      month: 'long',
       day: 'numeric',
     });
 
-    p.setFont('helvetica', 'normal');
-    p.setTextColor(55, 65, 81);
-    p.setFontSize(9.5);
-    p.text('Course: BCS501 (SEPM)', 24, 155);
-    p.text(`Issued On: ${issuedDate}`, 24, 162);
-    p.text(`Certificate ID: ${verifyId}`, 24, 169);
+    // Date & Location row with simple drawn icons
+    const rowY = 141.5;
+    p.setDrawColor(11, 37, 60);
+    p.setLineWidth(0.45);
+    p.rect(103, rowY - 3.6, 4.2, 4.2);
+    p.line(103, rowY - 2.2, 107.2, rowY - 2.2);
+    p.setFont('helvetica', 'bold');
+    p.setTextColor(17, 24, 39);
+    p.setFontSize(10);
+    p.text(issuedDate, 110, rowY);
 
-    p.setFillColor(238, 248, 242);
-    p.setDrawColor(0, 107, 54);
-    p.setLineWidth(0.8);
-    p.roundedRect(102, 149, 93, 28, 3, 3, 'FD');
-    p.setDrawColor(184, 134, 11);
+    p.setDrawColor(156, 163, 175);
     p.setLineWidth(0.4);
-    p.roundedRect(104, 151, 89, 24, 2, 2, 'S');
+    p.line(154, rowY - 4, 154, rowY + 1.5);
 
+    p.setFillColor(11, 37, 60);
+    p.circle(162, rowY - 2.3, 1.5, 'F');
+    p.triangle(160.7, rowY - 1.6, 163.3, rowY - 1.6, 162, rowY + 0.6, 'F');
+    p.text('Bengaluru', 166, rowY);
+
+    // Center uploaded verified seal (no repeated course/dept/college text beside it)
+    if (sealBytes) {
+      p.addImage(sealBytes, 'PNG', 133.5, 149, 30, 27.4);
+    } else {
+      p.setDrawColor(0, 140, 60);
+      p.setLineWidth(1.1);
+      p.circle(148.5, 163, 12);
+      p.setFont('helvetica', 'bold');
+      p.setTextColor(0, 140, 60);
+      p.setFontSize(7.5);
+      p.text('VERIFIED', 148.5, 164, { align: 'center' });
+    }
     p.setFont('helvetica', 'bold');
     p.setTextColor(0, 107, 54);
-    p.setFontSize(10.5);
-    p.text('DIGITALLY SIGNED & VERIFIED', 148.5, 160, { align: 'center' });
-
-    p.setFont('helvetica', 'normal');
-    p.setTextColor(31, 41, 55);
-    p.setFontSize(8.5);
-    p.text('HKBK College of Engineering', 148.5, 166.5, { align: 'center' });
-    p.setTextColor(75, 85, 99);
     p.setFontSize(7.5);
-    p.text('Electronic Verification · No Manual Signature Required', 148.5, 172, {
-      align: 'center',
-    });
+    p.text('DIGITALLY SIGNED & VERIFIED', 148.5, 181.5, { align: 'center' });
 
-    p.setDrawColor(0, 107, 54);
-    p.setLineWidth(0.4);
-    p.rect(236, 143, 38, 38);
-    p.addImage(qrDataUrl, 'PNG', 237.5, 144.5, 35, 35);
+    // Bottom-right QR code (left of the corner ribbon)
+    p.setDrawColor(11, 37, 60);
+    p.setLineWidth(0.35);
+    p.rect(213, 149, 28, 28);
+    p.addImage(qrDataUrl, 'PNG', 213.8, 149.8, 26.4, 26.4);
+    p.setFillColor(17, 24, 39);
+    p.roundedRect(216.5, 178.5, 21, 4.5, 1, 1, 'F');
     p.setFont('helvetica', 'bold');
-    p.setTextColor(0, 107, 54);
-    p.setFontSize(8);
-    p.text('SCAN TO VERIFY', 255, 187, { align: 'center' });
+    p.setTextColor(255, 255, 255);
+    p.setFontSize(5.8);
+    p.text('SCAN TO VERIFY', 227, 181.6, { align: 'center' });
 
-    p.save(`${a.usn}-certificate.pdf`);
+    // Bottom-left certificate ID & issued date
+    p.setFont('helvetica', 'normal');
+    p.setTextColor(75, 85, 99);
+    p.setFontSize(7.8);
+    p.text(`Certificate ID: ${verifyId}   |   Issued: ${issuedDate}`, 24, 189);
+
+    p.save(`${certAttempt.usn}-certificate.pdf`);
+  }
+
+  function handleCertificateClick() {
+    if (a?.feedback) {
+      downloadCertificate();
+      return;
+    }
+    setFeedbackError('');
+    setFeedbackModalOpen(true);
+  }
+
+  function toggleFeedbackArea(area) {
+    setFeedbackAreas((prev) =>
+      prev.includes(area) ? prev.filter((item) => item !== area) : [...prev, area]
+    );
+  }
+
+  async function submitFeedback(e) {
+    e.preventDefault();
+    setFeedbackError('');
+    if (!feedbackRating || feedbackRating < 1 || feedbackRating > 5) {
+      setFeedbackError('Please select a rating from 1 to 5.');
+      return;
+    }
+    if (!feedbackHelpfulness) {
+      setFeedbackError('Please select how helpful this NPTEL content was for placement readiness.');
+      return;
+    }
+    if (feedbackAreas.length === 0) {
+      setFeedbackError('Please select at least one area where the NPTEL content helped you.');
+      return;
+    }
+    const comment = feedbackComment.trim();
+    if (comment.length < 5) {
+      setFeedbackError('Please write a brief note (at least 5 characters) on how it has helped you.');
+      return;
+    }
+
+    setFeedbackBusy(true);
+    try {
+      const res = await call('feedback', {
+        overallRating: feedbackRating,
+        placementHelpfulness: feedbackHelpfulness,
+        helpedAreas: feedbackAreas,
+        howItHelped: comment,
+      });
+      apply(res);
+      setFeedbackModalOpen(false);
+      await downloadCertificate(res);
+    } catch (err) {
+      setFeedbackError(err.message);
+    } finally {
+      setFeedbackBusy(false);
+    }
   }
 
   async function downloadReport() {
@@ -846,9 +1195,20 @@ export default function Page() {
       'reason',
       'startedAt',
       'submittedAt',
+      'feedbackRating',
+      'feedbackHelpfulness',
+      'feedbackAreas',
+      'feedbackComment',
       'answers',
       'violations',
     ];
+    const valueFor = (r, k) => {
+      if (k === 'feedbackRating') return r.feedback?.overallRating ?? '';
+      if (k === 'feedbackHelpfulness') return r.feedback?.placementHelpfulness ?? '';
+      if (k === 'feedbackAreas') return (r.feedback?.helpedAreas || []).join('; ');
+      if (k === 'feedbackComment') return r.feedback?.howItHelped ?? '';
+      return r[k];
+    };
     const cell = (v) =>
       '"' +
       String(v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : v)
@@ -856,7 +1216,7 @@ export default function Page() {
         .replaceAll('"', '""') +
       '"';
     const blob = new Blob(
-      [fields.join(',') + '\n' + filtered.map((r) => fields.map((k) => cell(r[k])).join(',')).join('\n')],
+      [fields.join(',') + '\n' + filtered.map((r) => fields.map((k) => cell(valueFor(r, k))).join(',')).join('\n')],
       { type: 'text/csv' }
     );
     const url = URL.createObjectURL(blob);
@@ -867,11 +1227,32 @@ export default function Page() {
     URL.revokeObjectURL(url);
   }
 
+  const feedbackRows = filtered.filter((r) => r.feedback);
+  const avgFeedbackRating = feedbackRows.length
+    ? (
+        feedbackRows.reduce((sum, r) => sum + (Number(r.feedback.overallRating) || 0), 0) /
+        feedbackRows.length
+      ).toFixed(1)
+    : '—';
+  const helpedCount = feedbackRows.filter(
+    (r) =>
+      r.feedback.placementHelpfulness === 'Significantly helped' ||
+      r.feedback.placementHelpfulness === 'Moderately helped'
+  ).length;
+  const areaCounts = {};
+  for (const r of feedbackRows) {
+    for (const area of r.feedback.helpedAreas || []) {
+      areaCounts[area] = (areaCounts[area] || 0) + 1;
+    }
+  }
+  const topFeedbackArea =
+    Object.entries(areaCounts).sort((x, y) => y[1] - x[1])[0]?.[0] || '—';
+
   return (
     <>
       <header>
         <strong>
-          SEPM Assessment <em>AI</em>
+          Agile Assessment <em>AI</em>
         </strong>
         <span>HKBK College of Engineering · BCS501</span>
         {view !== 'exam' && (
@@ -939,7 +1320,7 @@ export default function Page() {
                 </button>
               </div>
               <div className="art">
-                <div>SEPM ASSESSMENT / BCS501</div>
+                <div>AGILE ASSESSMENT AI · BCS501</div>
                 <h2>
                   50 questions.
                   <br />
@@ -1046,7 +1427,22 @@ export default function Page() {
 
         {view === 'exam' && q && (
           <>
-            <section className="panel">
+            <div className="exam-watermark-layer" aria-hidden="true">
+              {Array.from({ length: 18 }).map((_, idx) => (
+                <span key={idx} className="exam-watermark-item">
+                  {a.email} · {a.usn} · LIVE
+                </span>
+              ))}
+            </div>
+            <section className="panel exam-panel-wrap">
+              <div className="live-bar">
+                <span className="live-pill">
+                  <i className="live-dot" /> LIVE PROCTORED ASSESSMENT · AI-SHIELD ACTIVE
+                </span>
+                <span>
+                  {a.email} · {a.usn}
+                </span>
+              </div>
               <div className="split">
                 <small>
                   QUESTION {a.index + 1} / {data.total}
@@ -1059,29 +1455,52 @@ export default function Page() {
               <div className="bar">
                 <i style={{ width: `${((a.index + 1) / data.total) * 100}%` }} />
               </div>
-              <small>{q.type === 'mcq' ? 'SELECT ONE ANSWER' : 'SELECT ALL CORRECT ANSWERS'}</small>
-              <h2>{q.question}</h2>
-              {q.image && <img className="diagram" src={q.image} alt="UML diagram" />}
-              {q.options.map((o) => (
-                <label className={'option ' + (selected.includes(o.id) ? 'chosen' : '')} key={o.id}>
-                  <input
-                    type={q.type === 'mcq' ? 'radio' : 'checkbox'}
-                    name="option"
-                    checked={selected.includes(o.id)}
-                    onChange={() => {
-                      const next =
-                        q.type === 'mcq'
-                          ? [o.id]
-                          : selected.includes(o.id)
-                            ? selected.filter((x) => x !== o.id)
-                            : [...selected, o.id];
-                      S(next);
-                      act('answer', { id: q._id, selected: next });
-                    }}
+              {!examFocused && !warning && (
+                <div className="focus-shield">
+                  Live exam paused: click inside this assessment window to view the question.
+                </div>
+              )}
+              <div className={!examFocused || warning ? 'exam-obscured' : ''}>
+                <small>{q.type === 'mcq' ? 'SELECT ONE ANSWER' : 'SELECT ALL CORRECT ANSWERS'}</small>
+                <div style={{ margin: '12px 0 14px' }}>
+                  <ProtectedCanvasText
+                    text={q.question}
+                    watermark={`${a.email} · ${a.usn}`}
+                    fontSize={19}
+                    fontWeight="700"
+                    lineHeight={27}
                   />
-                  {o.text}
-                </label>
-              ))}
+                </div>
+                {q.image && <img className="diagram" src={q.image} alt="UML diagram" />}
+                {q.options.map((o) => (
+                  <label className={'option ' + (selected.includes(o.id) ? 'chosen' : '')} key={o.id}>
+                    <input
+                      type={q.type === 'mcq' ? 'radio' : 'checkbox'}
+                      name="option"
+                      checked={selected.includes(o.id)}
+                      onChange={() => {
+                        const next =
+                          q.type === 'mcq'
+                            ? [o.id]
+                            : selected.includes(o.id)
+                              ? selected.filter((x) => x !== o.id)
+                              : [...selected, o.id];
+                        S(next);
+                        act('answer', { id: q._id, selected: next });
+                      }}
+                    />
+                    <span className="option-canvas">
+                      <ProtectedCanvasText
+                        text={o.text}
+                        watermark={a.email}
+                        fontSize={15}
+                        fontWeight="400"
+                        lineHeight={22}
+                      />
+                    </span>
+                  </label>
+                ))}
+              </div>
               <p className="muted">
                 {selected.length === 0
                   ? 'Select an option or click Skip to move to the next question.'
@@ -1141,6 +1560,7 @@ export default function Page() {
                     <button
                       onClick={() => {
                         W('');
+                        setExamFocused(true);
                         document.documentElement.requestFullscreen?.().catch(() => {});
                       }}
                     >
@@ -1219,8 +1639,8 @@ export default function Page() {
               </div>
               <div className="actions">
                 <button onClick={downloadReport}>Download report</button>
-                <button className="outline" onClick={downloadCertificate}>
-                  Download certificate
+                <button className="outline" onClick={handleCertificateClick}>
+                  {a.feedback ? 'Download certificate' : 'Feedback & Download certificate'}
                 </button>
                 {a.verifyId && (
                   <a
@@ -1233,7 +1653,151 @@ export default function Page() {
                   </a>
                 )}
               </div>
+              {a.feedback ? (
+                <p className="muted" style={{ marginTop: 12, marginBottom: 0 }}>
+                  <span className="badge ok" style={{ marginBottom: 0 }}>
+                    Feedback Submitted ✓ ({a.feedback.overallRating}/5)
+                  </span>{' '}
+                  Your certificate is unlocked and ready to download.
+                </p>
+              ) : (
+                <div className="feedback-banner" style={{ marginTop: 14, marginBottom: 0 }}>
+                  <strong>Certificate Unlock Requirement:</strong> Before downloading your
+                  certificate, please answer a few quick feedback questions on this{' '}
+                  <strong>NPTEL Software Engineering</strong> content for placement readiness and
+                  how it has helped you.
+                </div>
+              )}
             </section>
+
+            {feedbackModalOpen && (
+              <div className="overlay" role="dialog" aria-modal="true" aria-labelledby="fb-title">
+                <div className="panel modal-panel">
+                  <div className="split">
+                    <div>
+                      <small>PRE-CERTIFICATE FEEDBACK</small>
+                      <h2 id="fb-title" style={{ margin: '4px 0 6px' }}>
+                        NPTEL Software Engineering · Placement Readiness
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      className="plain"
+                      disabled={feedbackBusy}
+                      onClick={() => setFeedbackModalOpen(false)}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    This assessment features <strong>NPTEL Software Engineering</strong> content
+                    curated for <strong>placement readiness</strong>. Before downloading your
+                    certificate, please share how this content has helped you.
+                  </p>
+                  {feedbackError && (
+                    <p role="alert" className="alert">
+                      {feedbackError}
+                    </p>
+                  )}
+                  <form onSubmit={submitFeedback}>
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: 8 }}>
+                        1. How would you rate this NPTEL Software Engineering content for placement
+                        readiness? *
+                      </strong>
+                      <div className="rating-row">
+                        {[
+                          [1, '1 · Poor'],
+                          [2, '2 · Fair'],
+                          [3, '3 · Good'],
+                          [4, '4 · Very Good'],
+                          [5, '5 · Excellent'],
+                        ].map(([val, label]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            className={`rating-btn ${feedbackRating === val ? 'chosen' : ''}`}
+                            onClick={() => setFeedbackRating(val)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <label>
+                      <strong>
+                        2. How much did this NPTEL Software Engineering content help your placement
+                        readiness? *
+                      </strong>
+                      <select
+                        value={feedbackHelpfulness}
+                        onChange={(e) => setFeedbackHelpfulness(e.target.value)}
+                        required
+                      >
+                        <option value="">Select an option</option>
+                        {PLACEMENT_HELPFULNESS_OPTIONS.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div>
+                      <strong style={{ display: 'block', marginBottom: 6 }}>
+                        3. Which placement-readiness skills did this NPTEL Software Engineering
+                        content help strengthen? *
+                      </strong>
+                      {FEEDBACK_AREA_OPTIONS.map((area) => (
+                        <label
+                          key={area}
+                          className={`option ${feedbackAreas.includes(area) ? 'chosen' : ''}`}
+                          style={{ margin: '6px 0', padding: '10px 12px' }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={feedbackAreas.includes(area)}
+                            onChange={() => toggleFeedbackArea(area)}
+                          />
+                          {area}
+                        </label>
+                      ))}
+                    </div>
+
+                    <label>
+                      <strong>
+                        4. How has this NPTEL Software Engineering content helped you prepare for
+                        placements and technical interviews? *
+                      </strong>
+                      <textarea
+                        value={feedbackComment}
+                        onChange={(e) => setFeedbackComment(e.target.value)}
+                        placeholder="Share how this NPTEL Software Engineering content improved your concepts or placement readiness..."
+                        maxLength={1000}
+                        required
+                      />
+                    </label>
+
+                    <div className="actions">
+                      <button type="submit" disabled={feedbackBusy}>
+                        {feedbackBusy
+                          ? 'Saving feedback & generating certificate…'
+                          : 'Submit Feedback & Download Certificate'}
+                      </button>
+                      <button
+                        type="button"
+                        className="outline"
+                        disabled={feedbackBusy}
+                        onClick={() => setFeedbackModalOpen(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
             <h2>Assessment report & detailed answers</h2>
             {data.questions.map((item, idx) => {
               const outcome = getQuestionOutcome(item);
@@ -1425,6 +1989,76 @@ export default function Page() {
             </section>
 
             <section className="panel">
+              <div className="split">
+                <div>
+                  <h2>Live Assessment Monitor</h2>
+                  <p className="muted" style={{ margin: 0 }}>
+                    Auto-refreshes every 5s. Shows active candidates taking the live assessment.
+                  </p>
+                </div>
+                <span className="badge ok" style={{ marginBottom: 0 }}>
+                  {filtered.filter((r) => r.status === 'active').length} Live Now
+                </span>
+              </div>
+              {filtered.filter((r) => r.status === 'active').length === 0 ? (
+                <p className="muted" style={{ marginTop: 12, marginBottom: 0 }}>
+                  No active candidates in progress right now.
+                </p>
+              ) : (
+                <div className="scroll" style={{ marginTop: 12 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        {['Name', 'USN', 'Section', 'Progress', 'Camera', 'Window', 'Warnings', 'Last Seen'].map(
+                          (x) => (
+                            <th key={x}>{x}</th>
+                          )
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filtered
+                        .filter((r) => r.status === 'active')
+                        .map((r) => {
+                          const ageSec = r.lastSeenAt
+                            ? Math.max(0, Math.round((adminNow - r.lastSeenAt) / 1000))
+                            : null;
+                          return (
+                            <tr key={r.usn}>
+                              <td>{r.name}</td>
+                              <td>{r.usn}</td>
+                              <td>{r.section}</td>
+                              <td>
+                                Q {Math.min((r.index || 0) + 1, r.total || 50)} / {r.total || 50}
+                              </td>
+                              <td>
+                                <span className={`badge ${r.camOn ? 'ok' : 'bad'}`} style={{ marginBottom: 0 }}>
+                                  {r.camOn ? 'CAM ON' : 'CAM OFF'}
+                                </span>
+                              </td>
+                              <td>
+                                {r.liveFocused === false || r.liveFullscreen === false ? (
+                                  <span className="badge warn" style={{ marginBottom: 0 }}>
+                                    Alert
+                                  </span>
+                                ) : (
+                                  <span className="badge ok" style={{ marginBottom: 0 }}>
+                                    Focused
+                                  </span>
+                                )}
+                              </td>
+                              <td>{(r.violations || []).length}/5</td>
+                              <td>{ageSec == null ? '—' : `${ageSec}s ago`}</td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            <section className="panel">
               <h2>Student records</h2>
               <div className="actions">
                 <select value={section} onChange={(e) => F(e.target.value)}>
@@ -1444,6 +2078,7 @@ export default function Page() {
                       E('');
                       const res = await call('admin-data');
                       R(res.rows);
+                      if (res.serverNow) setAdminNow(res.serverNow);
                       if (res.schedule) setSchedule(res.schedule);
                     } catch (err) {
                       E(err.message);
@@ -1458,11 +2093,18 @@ export default function Page() {
                 <table>
                   <thead>
                     <tr>
-                      {['Name', 'USN', 'Section', 'Email', 'Score', 'Status', 'Warnings'].map(
-                        (x) => (
-                          <th key={x}>{x}</th>
-                        )
-                      )}
+                      {[
+                        'Name',
+                        'USN',
+                        'Section',
+                        'Email',
+                        'Score',
+                        'Status',
+                        'Warnings',
+                        'Feedback',
+                      ].map((x) => (
+                        <th key={x}>{x}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
@@ -1475,11 +2117,93 @@ export default function Page() {
                         <td>{r.score ?? '—'}</td>
                         <td>{r.status}</td>
                         <td>{(r.violations || []).length}</td>
+                        <td>
+                          {r.feedback
+                            ? `${r.feedback.overallRating}/5 · ${r.feedback.placementHelpfulness}`
+                            : 'Pending'}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+            </section>
+
+            <section className="panel">
+              <div className="split">
+                <div>
+                  <h2>Student Feedback · NPTEL Placement Readiness</h2>
+                  <p className="muted" style={{ margin: 0 }}>
+                    Responses collected from students before certificate download on how the NPTEL
+                    Software Engineering content helped their placement readiness.
+                  </p>
+                </div>
+              </div>
+              <div className="stats-grid">
+                <div className="stat-card">
+                  <small>FEEDBACK RESPONSES</small>
+                  <strong>
+                    {feedbackRows.length} / {filtered.length}
+                  </strong>
+                </div>
+                <div className="stat-card">
+                  <small>AVERAGE RATING</small>
+                  <strong>{avgFeedbackRating} / 5</strong>
+                </div>
+                <div className="stat-card">
+                  <small>HELPED PLACEMENT PREP</small>
+                  <strong>
+                    {feedbackRows.length
+                      ? `${Math.round((helpedCount / feedbackRows.length) * 100)}%`
+                      : '—'}
+                  </strong>
+                </div>
+                <div className="stat-card">
+                  <small>TOP STRENGTHENED AREA</small>
+                  <strong style={{ fontSize: 15 }}>{topFeedbackArea}</strong>
+                </div>
+              </div>
+
+              {feedbackRows.length === 0 ? (
+                <p className="muted">
+                  No student feedback submitted yet{section !== 'all' ? ` for Section ${section}` : ''}.
+                </p>
+              ) : (
+                <div className="feedback-list">
+                  {feedbackRows.map((r) => (
+                    <div key={r.usn} className="feedback-card">
+                      <div className="split">
+                        <div>
+                          <strong>{r.name}</strong> ({r.usn} · Section {r.section}) · Score:{' '}
+                          <strong>{r.score ?? '—'}</strong>
+                        </div>
+                        <div className="actions">
+                          <span className="badge ok" style={{ marginBottom: 0 }}>
+                            Rating: {r.feedback.overallRating}/5
+                          </span>
+                          <span className="badge warn" style={{ marginBottom: 0 }}>
+                            {r.feedback.placementHelpfulness}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="tag-list">
+                        {(r.feedback.helpedAreas || []).map((area) => (
+                          <span key={area} className="tag">
+                            {area}
+                          </span>
+                        ))}
+                      </div>
+                      <p style={{ margin: '8px 0 4px' }}>{r.feedback.howItHelped}</p>
+                      <small className="muted">
+                        Submitted:{' '}
+                        {r.feedback.submittedAt
+                          ? new Date(r.feedback.submittedAt).toLocaleString()
+                          : '—'}
+                      </small>
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
           </>
         )}

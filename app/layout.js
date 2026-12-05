@@ -1,7 +1,7 @@
 import './style.css';
 
 export const metadata = {
-  title: 'SEPM Assessment AI · HKBK College of Engineering',
+  title: 'Agile Assessment AI · HKBK College of Engineering',
   description: 'BCS501 Software Engineering and Project Management assessment platform',
 };
 

@@ -1,4 +1,4 @@
-# SEPM Assessment AI
+# Agile Assessment AI
 Next.js 15, MongoDB Atlas, optional Groq AI, jsPDF, camera capture, and QR certificate verification for HKBK College of Engineering (BCS501 · Software Engineering and Project Management).
 
 ## Run & Deploy to Vercel

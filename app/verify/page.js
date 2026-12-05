@@ -4,7 +4,7 @@ import { getDb } from '../../lib/mongodb';
 export const dynamic = 'force-dynamic';
 
 export const metadata = {
-  title: 'Certificate Verification · HKBK College of Engineering',
+  title: 'Certificate Verification · Agile Assessment AI',
   description:
     'Verify Software Engineering and Project Management (BCS501) completion certificates',
 };
@@ -64,8 +64,9 @@ export default async function VerifyPage({ searchParams }) {
     <>
       <header>
         <strong>
-          HKBK College of Engineering <em>· Certificate Verification</em>
+          Agile Assessment <em>AI</em>
         </strong>
+        <span>HKBK College of Engineering · Certificate Verification</span>
         <nav>
           <Link href="/" className="btn-link">
             Assessment Portal
